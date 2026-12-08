@@ -1,0 +1,20 @@
+{
+  "streams": [
+    {
+      "codec_name": "mp3",
+      "sample_rate": "22050",
+      "channels": 1,
+      "bit_rate": "80000"
+    }
+  ],
+  "format": {
+    "duration": "1.200000",
+    "bit_rate": "80000",
+    "tags": {
+      "title": "Opening Credits",
+      "track": "1/2",
+      "album": "Fixture Book",
+      "artist": "Fixture Author"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+;FFMETADATA1
+title=Fixture Book
+album=Fixture Book
+artist=Fixture Author
+genre=Audiobook
+[CHAPTER]
+TIMEBASE=1/1000
+START=0
+END=1200
+title=Opening Credits
+[CHAPTER]
+TIMEBASE=1/1000
+START=1200
+END=2400
+title=Part / One
