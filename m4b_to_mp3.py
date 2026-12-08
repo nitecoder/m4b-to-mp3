@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -48,6 +49,9 @@ ENCODING_VERSION = 1
 POLICY_TAG = "encoding_policy"
 POLICY_KEYS = {"schema", "codec", "mode", "bitrate", "sample_rate", "channels", "channel_mode", "vbr_quality", "compression_level"}
 MAX_CHAPTER_STEM_BYTES = 180
+ASCII_FOLDS = {"ß": "ss", "ẞ": "SS", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE",
+               "ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D",
+               "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ı": "i"}
 MAX_TAG_BYTES = 512
 MAX_CHAPTER_TAG_BYTES = 65536
 COPY_SOURCE_TAGS = ("album_artist", "composer", "publisher", "copyright",
@@ -105,6 +109,13 @@ class RunStats:
     detail_lines: list = field(default_factory=list)
     defer_details: bool = False
 
+    def absorb(self, other):
+        for field_name in ("kept", "created", "reencoded", "removed", "would_create",
+                           "would_reencode", "would_remove", "failed", "error_count"):
+            setattr(self, field_name, getattr(self, field_name) + getattr(other, field_name))
+        self.errors.extend(other.errors[:max(0, 20 - len(self.errors))])
+        self.detail_lines.extend(other.detail_lines)
+
     def record_error(self, path, error, verbose=False):
         description = error_description(error)
         self.failed += 1
@@ -142,6 +153,7 @@ class AdaptiveJobs:
         self.cooldown_seconds = cooldown_seconds
         self.condition = threading.Condition()
         self.active = 0
+        self.waiters = deque()
         self.generation = 0
         self.kind = None
         self.candidate_kind = None
@@ -166,6 +178,21 @@ class AdaptiveJobs:
     def current_limit(self):
         with self.condition:
             return self.limit
+
+    def reserve(self):
+        ticket = object()
+        with self.condition:
+            self.waiters.append(ticket)
+            self.condition.notify_all()
+        return ticket
+
+    def cancel(self, ticket):
+        with self.condition:
+            try:
+                self.waiters.remove(ticket)
+            except ValueError:
+                pass
+            self.condition.notify_all()
 
     def _observe(self, kind, units, started, finished, generation):
         if generation != self.generation or kind is None or units <= 0:
@@ -218,12 +245,18 @@ class AdaptiveJobs:
             self.best_rate = None
         self.condition.notify_all()
 
-    def run(self, work, measure, stop_event):
+    def run(self, work, measure, stop_event, ticket=None):
+        if ticket is None:
+            ticket = self.reserve()
         with self.condition:
-            while self.active >= self.limit and not stop_event.is_set():
+            while ((self.waiters[0] is not ticket or self.active >= self.limit)
+                   and not stop_event.is_set()):
                 self.condition.wait(timeout=0.2)
             if stop_event.is_set():
+                self.waiters.remove(ticket)
+                self.condition.notify_all()
                 return ChapterOutcome("CANCELLED")
+            self.waiters.popleft()
             self.active += 1
             generation = self.generation
             started = self.clock()
@@ -241,6 +274,18 @@ class AdaptiveJobs:
                 self.condition.notify_all()
 
 
+class FixedJobs(AdaptiveJobs):
+    """Share a fixed job limit across concurrently processed books."""
+
+    def __init__(self, maximum):
+        super().__init__(maximum)
+        self.limit = maximum
+        self.history = [maximum]
+
+    def _observe(self, kind, units, started, finished, generation):
+        pass
+
+
 def chapter_measure(chapter, outcome):
     if outcome.work_kind is None:
         return None, 0
@@ -249,11 +294,13 @@ def chapter_measure(chapter, outcome):
     return outcome.work_kind, max(1.0, float(chapter["duration"]))
 
 
-def run_limited(limiter, stop_event, work, measure):
+def run_limited(limiter, stop_event, work, measure, ticket=None):
     if stop_event.is_set():
+        if ticket is not None:
+            limiter.cancel(ticket)
         return ChapterOutcome("CANCELLED")
     if isinstance(limiter, AdaptiveJobs):
-        return limiter.run(work, measure, stop_event)
+        return limiter.run(work, measure, stop_event, ticket)
     if limiter is not None:
         with limiter:
             if stop_event.is_set():
@@ -263,7 +310,7 @@ def run_limited(limiter, stop_event, work, measure):
 
 
 class LiveProgress:
-    """Keep one animated terminal line per active chapter job."""
+    """Update scheduled chapter rows while they remain on screen."""
 
     FRAMES = {
         "Checking": "◐◓◑◒",
@@ -278,40 +325,95 @@ class LiveProgress:
         self.interval = interval
         self.lock = threading.Lock()
         self.jobs = {}
-        self.shown = 0
+        self.lines_written = 0
+        self.terminal_size = None
+        self.current_book = None
         self.tick = 0
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._animate, daemon=True)
         self.thread.start()
 
     @staticmethod
-    def _clip(text, columns):
+    def _char_width(char):
+        return (0 if unicodedata.category(char).startswith("M") else
+                2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1)
+
+    @classmethod
+    def _clip(cls, text, columns):
         used = 0
         output = []
         for char in text:
-            width = (0 if unicodedata.category(char).startswith("M") else
-                     2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1)
+            width = cls._char_width(char)
             if used + width > columns:
                 break
             output.append(char)
             used += width
         return "".join(output)
 
-    def _clear_locked(self):
-        if self.shown:
-            self.stream.write(f"\x1b[{self.shown}A\r\x1b[J")
-            self.shown = 0
+    def _size_locked(self):
+        size = shutil.get_terminal_size(fallback=(80, 24))
+        if self.terminal_size is not None and size != self.terminal_size:
+            for job in self.jobs.values():
+                job["line"] = None
+        self.terminal_size = size
+        return max(1, size.columns - 1), max(1, size.lines)
+
+    def _append_locked(self, text):
+        columns, _height = self._size_locked()
+        for line in str(text).split("\n"):
+            if not line:
+                self.stream.write("\n")
+                self.lines_written += 1
+                continue
+            while line:
+                part = self._clip(line, columns)
+                if not part:
+                    # Even one wide character cannot fit in this terminal.
+                    for job in self.jobs.values():
+                        job["line"] = None
+                    part = line[0]
+                self.stream.write(part + "\n")
+                self.lines_written += 1
+                line = line[len(part):]
+        self.stream.flush()
+
+    def _visible_locked(self, job):
+        _columns, height = self._size_locked()
+        line = job["line"]
+        if line is None:
+            return False
+        distance = self.lines_written - line
+        if distance >= height:
+            job["line"] = None
+            return False
+        return distance > 0
+
+    def _rewrite_locked(self, job, text):
+        distance = self.lines_written - job["line"]
+        self.stream.write(f"\x1b[{distance}A\r\x1b[2K{text}\x1b[{distance}B\r")
+        self.stream.flush()
+
+    def _live_line_locked(self, job):
+        columns, _height = self._size_locked()
+        stage = job["stage"]
+        if stage == "QUEUED":
+            status = stage
+        else:
+            frames = self.FRAMES.get(stage, self.FRAMES["Checking"])
+            status = f"{frames[self.tick % len(frames)]} {stage}"
+        width = len(str(job["total"]))
+        book = f"Book {job['display_book']} " if job["display_book"] is not None else ""
+        prefix = f"  [{book}{job['index']:>{width}}/{job['total']}] "
+        name_width = max(0, columns - len(prefix) - len(status) - 2)
+        name = self._clip(job["filename"], name_width)
+        padding = max(0, min(40, name_width) - sum(map(self._char_width, name)))
+        line = f"{prefix}{name}{' ' * padding}  {status}"
+        return self._clip(line, columns)
 
     def _draw_locked(self):
-        self._clear_locked()
-        columns = max(1, shutil.get_terminal_size(fallback=(80, 24)).columns - 1)
-        for position, (label, stage) in enumerate(self.jobs.values()):
-            frames = self.FRAMES.get(stage, self.FRAMES["Checking"])
-            spinner = frames[(self.tick + position) % len(frames)]
-            line = f"  {spinner} {stage:<10} {one_line(label)}"
-            self.stream.write(self._clip(line, columns) + "\n")
-            self.shown += 1
-        self.stream.flush()
+        for job in self.jobs.values():
+            if job["stage"] != "QUEUED" and self._visible_locked(job):
+                self._rewrite_locked(job, self._live_line_locked(job))
 
     def _animate(self):
         while not self.stopped.wait(self.interval):
@@ -320,53 +422,136 @@ class LiveProgress:
                     self.tick += 1
                     self._draw_locked()
 
-    def start(self, key, label):
+    def book_header(self, number, label, total):
         with self.lock:
-            self.jobs[key] = (label, "Checking")
-            self._draw_locked()
+            self.current_book = number
+            self._append_locked(f"\nBook {number}: {label} ({total} chapters)")
+
+    def queue(self, key, index, total, filename, book_number=None):
+        with self.lock:
+            job = {"index": index, "total": total, "filename": filename,
+                   "stage": "QUEUED", "line": None,
+                   "display_book": (book_number if book_number is not None and
+                                    book_number != self.current_book else None)}
+            self.jobs[key] = job
+            self._append_locked(self._live_line_locked(job))
+            job["line"] = self.lines_written - 1
+
+    def start(self, key):
+        self.stage(key, "Checking")
 
     def stage(self, key, stage):
         with self.lock:
             if key in self.jobs:
-                label, _previous = self.jobs[key]
-                self.jobs[key] = (label, stage)
-                self._draw_locked()
+                job = self.jobs[key]
+                job["stage"] = stage
+                if self._visible_locked(job):
+                    self._rewrite_locked(job, self._live_line_locked(job))
 
-    def finish(self, key):
+    def complete(self, key, index, total, filename, action, reason="", book_number=None):
         with self.lock:
-            self.jobs.pop(key, None)
-            self._draw_locked()
+            self._size_locked()
+            job = self.jobs.pop(key, None)
+            visible = job is not None and self._visible_locked(job)
+            display_book = (job["display_book"] if visible else
+                            book_number if book_number is not None and
+                            book_number != self.current_book else None)
+            line = format_chapter_line(index, total, filename, action, reason, display_book)
+            columns, _height = self._size_locked()
+            if visible:
+                if self._clip(line, columns) == line:
+                    self._rewrite_locked(job, line)
+                    return
+                width = len(str(total))
+                book = f"Book {display_book} " if display_book is not None else ""
+                compact = f"  [{book}{index:>{width}}/{total}] {action:<10} {filename}"
+                self._rewrite_locked(job, self._clip(compact, columns))
+                display_book = (book_number if book_number is not None and
+                                book_number != self.current_book else None)
+                line = format_chapter_line(index, total, filename, action, reason,
+                                           display_book)
+            self._append_locked(line)
 
-    def emit(self, line):
+    def emit(self, line, book_number=None):
         with self.lock:
-            self._clear_locked()
-            self.stream.write(str(line) + "\n")
-            self._draw_locked()
+            if book_number is not None and book_number != self.current_book:
+                line = f"  [Book {book_number}] {one_line(line)}"
+            self._append_locked(line)
 
     def close(self):
         self.stopped.set()
         self.thread.join()
         with self.lock:
             self.jobs.clear()
-            self._draw_locked()
+
+
+class PlainProgress:
+    """Serialize interleaved book output when stdout is not a terminal."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.lock = threading.Lock()
+        self.current_book = None
+
+    def book_header(self, number, label, total):
+        with self.lock:
+            self.current_book = number
+            print(f"\nBook {number}: {label} ({total} chapters)", file=self.stream, flush=True)
+
+    def emit(self, line, book_number=None):
+        with self.lock:
+            if book_number is not None and book_number != self.current_book:
+                line = f"  [Book {book_number}] {one_line(line)}"
+            print(line, file=self.stream, flush=True)
+
+    def queue(self, key, index, total, filename, book_number=None):
+        pass
+
+    def start(self, key):
+        pass
+
+    def stage(self, key, stage):
+        pass
+
+    def complete(self, key, index, total, filename, action, reason="", book_number=None):
+        with self.lock:
+            display_book = (book_number if book_number is not None and
+                            book_number != self.current_book else None)
+            print(format_chapter_line(index, total, filename, action, reason, display_book),
+                  file=self.stream, flush=True)
+
+
+def format_chapter_line(index, total, filename, action, reason="", book_number=None):
+    width = len(str(total))
+    book = f"Book {book_number} " if book_number is not None else ""
+    line = f"  [{book}{index:>{width}}/{total}] {filename:<40}  {action:<10}"
+    if reason:
+        line += f" ({one_line(reason)})"
+    return line.rstrip()
 
 
 def chapter_line(index, total, filename, action, reason="", emit=None):
-    width = len(str(total))
-    line = f"  [{index:>{width}}/{total}] {filename:<40}  {action:<10}"
-    if reason:
-        line += f" ({one_line(reason)})"
+    line = format_chapter_line(index, total, filename, action, reason)
     if emit is None:
-        print(line.rstrip(), flush=True)
+        print(line, flush=True)
     else:
-        emit(line.rstrip())
+        emit(line)
 
 
-def run_chapter_jobs(items, process, report, jobs, stop_event, capacity=None):
+def run_chapter_jobs(items, process, report, jobs, stop_event, capacity=None, scheduled=None):
     """Start the next items as slots open, and report each completed result."""
     if jobs == 1 or len(items) < 2:
         for item in items:
-            report(item, process(item))
+            if stop_event.is_set():
+                break
+            if scheduled is not None:
+                scheduled(item)
+            try:
+                outcome = process(item)
+            except KeyboardInterrupt:
+                report(item, ChapterOutcome("CANCELLED"))
+                raise
+            report(item, outcome)
         return
     with ThreadPoolExecutor(max_workers=jobs) as executor:
         pending = {}
@@ -379,15 +564,22 @@ def run_chapter_jobs(items, process, report, jobs, stop_event, capacity=None):
                    and not stop_event.is_set()):
                 index = next_submit
                 next_submit += 1
+                if scheduled is not None:
+                    scheduled(items[index])
                 pending[executor.submit(process, items[index])] = index
 
-        fill_slots()
         try:
+            fill_slots()
             while pending:
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     index = pending.pop(future)
-                    report(items[index], future.result())
+                    try:
+                        outcome = future.result()
+                    except KeyboardInterrupt:
+                        report(items[index], ChapterOutcome("CANCELLED"))
+                        raise
+                    report(items[index], outcome)
                 fill_slots()
         except KeyboardInterrupt:
             stop_event.set()
@@ -398,27 +590,37 @@ def run_chapter_jobs(items, process, report, jobs, stop_event, capacity=None):
                 for future in done:
                     index = pending.pop(future)
                     if future.cancelled():
+                        report(items[index], ChapterOutcome("CANCELLED"))
                         continue
                     try:
                         outcome = future.result()
                     except KeyboardInterrupt:
+                        report(items[index], ChapterOutcome("CANCELLED"))
                         continue
                     report(items[index], outcome)
             raise
 
 
-def run_chapters(chapters, details, process, report, jobs, stop_event, limiter=None):
+def run_chapters(chapters, details, process, report, jobs, stop_event, limiter=None,
+                 scheduled=None):
     """Settle cover placement before running independent remaining chapters."""
     remaining_start = 0
     if details["cover_index"] is not None:
         for remaining_start, chapter in enumerate(chapters, 1):
             details["cover_chapter_index"] = chapter["index"]
-            outcome = process(chapter)
+            if scheduled is not None:
+                scheduled(chapter)
+            try:
+                outcome = process(chapter)
+            except KeyboardInterrupt:
+                report(chapter, ChapterOutcome("CANCELLED"))
+                raise
             report(chapter, outcome)
             if outcome.action != "FAILED":
                 break
     capacity = limiter.current_limit if isinstance(limiter, AdaptiveJobs) else None
-    run_chapter_jobs(chapters[remaining_start:], process, report, jobs, stop_event, capacity)
+    run_chapter_jobs(chapters[remaining_start:], process, report, jobs, stop_event,
+                     capacity, scheduled)
 
 
 def print_summary(stats, interrupted=False, dry_run=False):
@@ -493,16 +695,16 @@ def clean_chapter_title(value, index):
 
 
 def safe_filename(name):
-    """Use a small portable alphabet and no spaces in the chapter stem."""
-    name = unicodedata.normalize("NFKC", str(name)[:4096])
+    """Fold titles to ASCII so chapter paths are portable across SMB filesystems."""
+    name = unicodedata.normalize("NFKD", str(name)[:4096])
     output = []
     for char in name:
-        category = unicodedata.category(char)
-        if category[0] in {"L", "N"} or (category[0] == "M" and output and
-                                         output[-1] not in {"-", "_"}):
+        if char.isascii() and (char.isalnum() or char == "_"):
             output.append(char)
-        elif char == "_":
-            output.append(char)
+        elif char in ASCII_FOLDS:
+            output.append(ASCII_FOLDS[char])
+        elif unicodedata.category(char).startswith("M"):
+            continue
         else:
             output.append("-")
     stem = "".join(output)
@@ -697,10 +899,16 @@ def convert_chapter(source, destination, chapter, details, overwrite=True, stage
         else:
             valid, reason = validate_mp3(staged, chapter, details, diagnostics=diagnostics)
         if not valid:
-            raise ProcessingError(f"New MP3 failed validation: {reason}", "\n".join(diagnostics))
+            raise ProcessingError(f"New MP3 failed validation: {reason}",
+                                  "\n".join(part for part in (result.stderr, *diagnostics) if part))
         if stage is not None:
             stage("Publishing")
-        if not publish_mp3(staged, destination, overwrite):
+        try:
+            published = publish_mp3(staged, destination, overwrite)
+        except FileNotFoundError as error:
+            raise ProcessingError("MP3 publication failed: file or output folder missing",
+                                  str(error)) from error
+        if not published:
             raise ProcessingError("Unable to replace file")
 
 
@@ -971,7 +1179,7 @@ def sync_chapter(source, output, chapter, details, recorded_files, current_sourc
 
 
 def sync_book(source, force=False, verify=False, dry_run=False, stats=None, verbose=False,
-              jobs=None, limiter=None, stop_event=None, progress=None):
+              jobs=None, limiter=None, stop_event=None, progress=None, book_number=None):
     stats = stats if stats is not None else RunStats()
     output = source.parent / source.stem
     details = book_details(source)
@@ -993,41 +1201,65 @@ def sync_book(source, force=False, verify=False, dry_run=False, stats=None, verb
     book_failed = False
     jobs = default_jobs() if jobs is None else jobs
     stop_event = stop_event if stop_event is not None else threading.Event()
+    tickets = {}
+    ticket_lock = threading.Lock()
 
     def output_line(line):
         if progress is None:
             print(line, flush=True)
         else:
-            progress.emit(line)
+            progress.emit(line, book_number)
 
-    output_line(f"\nBook: {book_label(source)} ({details['total']} chapters)")
+    if book_number is None:
+        output_line(f"\nBook: {book_label(source)} ({details['total']} chapters)")
+    elif progress is None:
+        print(f"\nBook {book_number}: {book_label(source)} ({details['total']} chapters)",
+              flush=True)
+    else:
+        progress.book_header(book_number, book_label(source), details["total"])
     if dry_run:
         output_line(f"  Output: {output}")
     if dry_run and not output.exists():
         output_line(f"  Would create output folder: {output}")
 
+    def scheduled(chapter):
+        if progress is not None:
+            progress.queue((str(source), chapter["index"]), chapter["index"],
+                           details["total"], chapter["filename"], book_number)
+        if isinstance(limiter, AdaptiveJobs):
+            ticket = limiter.reserve()
+            with ticket_lock:
+                tickets[chapter["index"]] = ticket
+
     def process(chapter):
+        with ticket_lock:
+            ticket = tickets.pop(chapter["index"], None)
         def work():
-            if progress is None:
+            if progress is None or isinstance(progress, PlainProgress):
                 return sync_chapter(source, output, chapter, details, recorded_files,
                                     current_source, source_changed, fast_cache, old is None,
                                     force, verify, dry_run)
             key = (str(source), chapter["index"])
-            progress.start(key, chapter["filename"])
-            try:
-                return sync_chapter(source, output, chapter, details, recorded_files,
-                                    current_source, source_changed, fast_cache, old is None,
-                                    force, verify, dry_run,
-                                    stage=lambda name: progress.stage(key, name))
-            finally:
-                progress.finish(key)
+            progress.start(key)
+            return sync_chapter(source, output, chapter, details, recorded_files,
+                                current_source, source_changed, fast_cache, old is None,
+                                force, verify, dry_run,
+                                stage=lambda name: progress.stage(key, name))
         return run_limited(limiter, stop_event, work,
-                           lambda outcome: chapter_measure(chapter, outcome))
+                           lambda outcome: chapter_measure(chapter, outcome), ticket)
 
     def report(chapter, outcome):
         nonlocal planned, book_failed
         if outcome.action == "CANCELLED":
             book_failed = True
+            with ticket_lock:
+                ticket = tickets.pop(chapter["index"], None)
+            if ticket is not None:
+                limiter.cancel(ticket)
+            if progress is not None:
+                progress.complete((str(source), chapter["index"]), chapter["index"],
+                                  details["total"], chapter["filename"], "CANCELLED",
+                                  book_number=book_number)
             return
         if outcome.action == "FAILED":
             book_failed = True
@@ -1049,11 +1281,27 @@ def sync_book(source, force=False, verify=False, dry_run=False, stats=None, verb
                 else:
                     stats.reencoded += 1
                 new_files[chapter["filename"]] = outcome.signature
-        chapter_line(chapter["index"], details["total"], chapter["filename"],
-                     outcome.action, outcome.reason,
-                     emit=progress.emit if progress else None)
+        if progress is None:
+            chapter_line(chapter["index"], details["total"], chapter["filename"],
+                         outcome.action, outcome.reason)
+        else:
+            progress.complete((str(source), chapter["index"]), chapter["index"],
+                              details["total"], chapter["filename"], outcome.action,
+                              outcome.reason, book_number)
 
-    run_chapters(details["chapters"], details, process, report, jobs, stop_event, limiter)
+    try:
+        run_chapters(details["chapters"], details, process, report, jobs, stop_event,
+                     limiter, scheduled if progress is not None or
+                     isinstance(limiter, AdaptiveJobs) else None)
+    finally:
+        with ticket_lock:
+            remaining_tickets = list(tickets.values())
+            tickets.clear()
+        for ticket in remaining_tickets:
+            limiter.cancel(ticket)
+
+    if stop_event.is_set():
+        book_failed = True
 
     if source_signature(source) != current_source:
         raise ProcessingError("Source changed during conversion")
@@ -1117,31 +1365,69 @@ def sync_library(root, force=False, verify=False, dry_run=False, stats=None, ver
         output_key = str(source.parent / source.stem).casefold()
         output_counts[output_key] = output_counts.get(output_key, 0) + 1
     jobs = default_jobs() if jobs is None else jobs
+    limiter = limiter if limiter is not None else FixedJobs(jobs)
+    output = progress if progress is not None else PlainProgress(sys.stdout)
     stop_event = threading.Event()
-    for source in sources:
-        stats.books += 1
-        if output_counts[str(source.parent / source.stem).casefold()] > 1:
-            error = ProcessingError("Multiple source books share the same output folder")
-            line = f"  FAILED ({error}) - {book_label(source)}"
-            if progress is None:
-                print(line, flush=True)
-            else:
-                progress.emit(line)
-            stats.record_error(book_label(source), error, verbose)
-            continue
+
+    def process_book(source, number):
+        book_stats = RunStats(defer_details=stats.defer_details)
         try:
             sync_book(source, force=force, verify=verify, dry_run=dry_run,
-                      stats=stats, verbose=verbose, jobs=jobs, limiter=limiter,
-                      stop_event=stop_event, progress=progress)
+                      stats=book_stats, verbose=verbose, jobs=jobs, limiter=limiter,
+                      stop_event=stop_event, progress=output, book_number=number)
+        except KeyboardInterrupt:
+            stop_event.set()
+            return book_stats, True
         except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError,
                 RuntimeError, OSError) as error:
             description = error_description(error)
             line = f"  FAILED ({description}) - {book_label(source)}"
-            if progress is None:
-                print(line, flush=True)
-            else:
-                progress.emit(line)
-            stats.record_error(book_label(source), error, verbose)
+            output.emit(line, number)
+            book_stats.record_error(book_label(source), error, verbose)
+        return book_stats, False
+
+    pending = {}
+    next_source = 0
+
+    def fill_books(executor):
+        nonlocal next_source
+        while (next_source < len(sources) and len(pending) < min(2, jobs)
+               and not stop_event.is_set()):
+            source = sources[next_source]
+            number = next_source + 1
+            next_source += 1
+            stats.books += 1
+            if output_counts[str(source.parent / source.stem).casefold()] > 1:
+                error = ProcessingError("Multiple source books share the same output folder")
+                output.emit(f"  FAILED ({error}) - {book_label(source)}", number)
+                stats.record_error(book_label(source), error, verbose)
+                continue
+            pending[executor.submit(process_book, source, number)] = number
+
+    with ThreadPoolExecutor(max_workers=min(2, jobs)) as executor:
+        try:
+            fill_books(executor)
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    pending.pop(future)
+                    book_stats, interrupted = future.result()
+                    stats.absorb(book_stats)
+                    if interrupted:
+                        raise KeyboardInterrupt
+                fill_books(executor)
+        except KeyboardInterrupt:
+            stop_event.set()
+            for future in pending:
+                future.cancel()
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    pending.pop(future)
+                    if not future.cancelled():
+                        book_stats, _interrupted = future.result()
+                        stats.absorb(book_stats)
+            raise
     return stats
 
 
@@ -1184,24 +1470,40 @@ def convert_single(source, output, force=False, dry_run=False, stats=None, verbo
         emit(f"  Would create output folder: {output}")
     jobs = default_jobs() if jobs is None else jobs
     stop_event = threading.Event()
+    tickets = {}
+    ticket_lock = threading.Lock()
+
+    def scheduled(chapter):
+        if progress is not None:
+            progress.queue((str(source), chapter["index"]), chapter["index"],
+                           details["total"], chapter["filename"])
+        if isinstance(limiter, AdaptiveJobs):
+            ticket = limiter.reserve()
+            with ticket_lock:
+                tickets[chapter["index"]] = ticket
 
     def process(chapter):
+        with ticket_lock:
+            ticket = tickets.pop(chapter["index"], None)
         def work():
             if progress is None:
                 return single_chapter(source, output, chapter, details, force, dry_run)
             key = (str(source), chapter["index"])
-            progress.start(key, chapter["filename"])
-            try:
-                return single_chapter(source, output, chapter, details, force, dry_run,
-                                      stage=lambda name: progress.stage(key, name))
-            finally:
-                progress.finish(key)
-        return run_limited(limiter, stop_event,
-                           work,
-                           lambda outcome: chapter_measure(chapter, outcome))
+            progress.start(key)
+            return single_chapter(source, output, chapter, details, force, dry_run,
+                                  stage=lambda name: progress.stage(key, name))
+        return run_limited(limiter, stop_event, work,
+                           lambda outcome: chapter_measure(chapter, outcome), ticket)
 
     def report(chapter, outcome):
         if outcome.action == "CANCELLED":
+            with ticket_lock:
+                ticket = tickets.pop(chapter["index"], None)
+            if ticket is not None:
+                limiter.cancel(ticket)
+            if progress is not None:
+                progress.complete((str(source), chapter["index"]), chapter["index"],
+                                  details["total"], chapter["filename"], "CANCELLED")
             return
         if outcome.action == "FAILED":
             stats.record_error(f"{book_label(source)}/{chapter['filename']}", outcome.error,
@@ -1217,11 +1519,24 @@ def convert_single(source, output, force=False, dry_run=False, stats=None, verbo
             stats.created += 1
         else:
             stats.reencoded += 1
-        chapter_line(chapter["index"], details["total"], chapter["filename"],
-                     outcome.action, outcome.reason,
-                     emit=progress.emit if progress is not None else None)
+        if progress is None:
+            chapter_line(chapter["index"], details["total"], chapter["filename"],
+                         outcome.action, outcome.reason)
+        else:
+            progress.complete((str(source), chapter["index"]), chapter["index"],
+                              details["total"], chapter["filename"], outcome.action,
+                              outcome.reason)
 
-    run_chapters(details["chapters"], details, process, report, jobs, stop_event, limiter)
+    try:
+        run_chapters(details["chapters"], details, process, report, jobs, stop_event,
+                     limiter, scheduled if progress is not None or
+                     isinstance(limiter, AdaptiveJobs) else None)
+    finally:
+        with ticket_lock:
+            remaining_tickets = list(tickets.values())
+            tickets.clear()
+        for ticket in remaining_tickets:
+            limiter.cancel(ticket)
     return stats
 
 

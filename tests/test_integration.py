@@ -103,6 +103,8 @@ class ConverterIntegrationTests(unittest.TestCase):
             os.close(master)
         self.assertEqual(result, 0, output)
         self.assertIn("\x1b[", output)
+        self.assertIn("QUEUED", output)
+        self.assertLess(output.index("[1/2]"), output.index("[2/2]"))
         self.assertIn("Encoding", output)
         self.assertIn("Validating", output)
         self.assertIn("Publishing", output)
@@ -328,6 +330,39 @@ class ConverterIntegrationTests(unittest.TestCase):
         before = snapshot(files[0].parent)
         self.assertIn("1 kept", self.assert_success("--sync", book_dir))
         self.assertEqual(snapshot(files[0].parent), before)
+
+    def test_accented_titles_use_ascii_paths_and_keep_original_tags(self):
+        book_dir = self.library / "Accented"
+        book_dir.mkdir()
+        source = book_dir / "Accented.m4b"
+        metadata = book_dir / "chapters.ffmetadata"
+        titles = ("Part III In the Vendée", "What the Imânus Is Doing")
+        metadata.write_text(
+            "FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1200\n"
+            f"title={titles[0]}\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1200\nEND=2400\n"
+            f"title={titles[1]}\n", encoding="utf-8")
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+             "sine=frequency=440:duration=2.4:sample_rate=22050",
+             "-f", "ffmetadata", "-i", str(metadata), "-map", "0:a",
+             "-map_metadata", "1", "-c:a", "aac", "-b:a", "64k",
+             "-f", "mp4", str(source)],
+            check=True, capture_output=True, text=True)
+
+        self.assertIn("2 created", self.assert_success("--sync", book_dir))
+        output = book_dir / source.stem
+        files = sorted(output.glob("*.mp3"))
+        self.assertEqual([file.name for file in files], [
+            "01-Part-III-In-the-Vendee.mp3", "02-What-the-Imanus-Is-Doing.mp3",
+        ])
+        self.assertEqual([probe(file)["format"]["tags"]["title"] for file in files],
+                         list(titles))
+        old_name = output / "01-Part-III-In-the-Vendée.mp3"
+        shutil.copy2(files[0], old_name)
+        repeat = self.assert_success("--sync", book_dir)
+        self.assertIn("2 kept", repeat)
+        self.assertIn("1 removed", repeat)
+        self.assertFalse(old_name.exists())
 
     def test_source_metadata_is_selected_and_chapter_title_is_exact(self):
         book_dir = self.library / "Metadata"
@@ -579,31 +614,80 @@ class ConverterIntegrationTests(unittest.TestCase):
         self.assertEqual(peak, 2)
         self.assertEqual((stats.created, stats.failed), (2, 0))
 
-    def test_books_finish_in_order_before_next_book_starts(self):
-        create_book(self.library, "Sequential Book A")
-        create_book(self.library, "Sequential Book B")
+    def test_books_overlap_without_exceeding_global_job_limit(self):
+        create_book(self.library, "Parallel Book A")
+        create_book(self.library, "Parallel Book B")
         original = converter.sync_book
+        original_convert = converter.convert_chapter
         events = []
+        book_barrier = threading.Barrier(2)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
 
         def track_book(source, *arguments, **options):
-            events.append(("start", source.parent.name))
+            with lock:
+                events.append(("start", source.parent.name))
+            book_barrier.wait(timeout=10)
             try:
                 return original(source, *arguments, **options)
             finally:
-                events.append(("finish", source.parent.name))
+                with lock:
+                    events.append(("finish", source.parent.name))
+
+        def track_convert(*arguments, **options):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(0.05)
+                return original_convert(*arguments, **options)
+            finally:
+                with lock:
+                    active -= 1
 
         stats = converter.RunStats()
         output = io.StringIO()
         with patch.object(converter, "sync_book", side_effect=track_book), \
+             patch.object(converter, "convert_chapter", side_effect=track_convert), \
              redirect_stdout(output):
-            converter.sync_library(self.library, jobs=4, stats=stats)
-        self.assertEqual(events, [
-            ("start", "Sequential Book A"), ("finish", "Sequential Book A"),
-            ("start", "Sequential Book B"), ("finish", "Sequential Book B"),
+            converter.sync_library(self.library, jobs=2, stats=stats)
+        self.assertEqual(sorted(event for event in events if event[0] == "start"), [
+            ("start", "Parallel Book A"), ("start", "Parallel Book B"),
         ])
+        self.assertEqual(len([event for event in events if event[0] == "finish"]), 2)
+        self.assertEqual(peak, 2)
         self.assertEqual((stats.books, stats.created, stats.failed), (2, 4, 0))
         text = output.getvalue()
-        self.assertLess(text.index("02-Part-One.mp3"), text.index("Book: Sequential Book B"))
+        self.assertIn("Book 1: Parallel Book A", text)
+        self.assertIn("Book 2: Parallel Book B", text)
+
+    def test_interrupted_book_does_not_publish_partial_sync_record(self):
+        source = create_book(self.library, "Interrupted Book")
+        details = converter.book_details(source)
+        details["chapters"] = [
+            {**details["chapters"][index % 2], "index": index + 1,
+             "filename": f"{index + 1:02d}-Part.mp3"}
+            for index in range(4)
+        ]
+        details["total"] = 4
+        details["cover_index"] = None
+        stop = threading.Event()
+        barrier = threading.Barrier(2)
+
+        def checked_chapter(*_arguments, **_options):
+            barrier.wait(timeout=10)
+            stop.set()
+            return converter.ChapterOutcome("KEEP", signature={"size": 1, "mtime_ns": 1})
+
+        output = io.StringIO()
+        with patch.object(converter, "book_details", return_value=details), \
+             patch.object(converter, "sync_chapter", side_effect=checked_chapter), \
+             redirect_stdout(output):
+            converter.sync_book(source, jobs=2, stop_event=stop)
+        self.assertIn("Book interrupted", output.getvalue())
+        self.assertFalse((source.parent / source.stem / converter.MANIFEST_NAME).exists())
 
     def test_single_file_dry_run_and_custom_output(self):
         source = create_book(self.library, "Book A")

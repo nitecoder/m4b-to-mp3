@@ -4,11 +4,11 @@ import copy
 import errno
 import io
 import json
+import os
 import subprocess
 import tempfile
 import threading
 import unittest
-import unicodedata
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -22,7 +22,9 @@ PROBE_FIXTURE = Path(__file__).parent / "data" / "mp3_probe.json"
 class NamingTests(unittest.TestCase):
     def test_safe_filename_preserves_readable_title(self):
         self.assertEqual(converter.safe_filename("Part / One"), "Part-One")
-        self.assertEqual(converter.safe_filename("A\u0301"), "\u00c1")
+        self.assertEqual(converter.safe_filename("A\u0301"), "A")
+        self.assertEqual(converter.safe_filename("Vendée / Imânus"), "Vendee-Imanus")
+        self.assertEqual(converter.safe_filename("Straße / Æsir"), "Strasse-AEsir")
         self.assertEqual(converter.safe_filename("..."), "Untitled")
         self.assertLessEqual(len(converter.safe_filename("x" * 300)), 180)
 
@@ -33,10 +35,20 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(converter.safe_filename("😀???"), "Untitled")
         self.assertEqual(converter.safe_filename("Ｆｕｌｌｗｉｄｔｈ？"), "Fullwidth")
         long_name = converter.safe_filename("漢字" * 100)
+        self.assertEqual(long_name, "Untitled")
         self.assertLessEqual(len(long_name.encode("utf-8")), converter.MAX_CHAPTER_STEM_BYTES)
-        self.assertTrue(all(unicodedata.category(char)[0] in {"L", "N", "M"}
-                            or char in "-_" for char in long_name))
+        self.assertTrue(all(char.isascii() and (char.isalnum() or char in "-_")
+                            for char in long_name))
         self.assertNotIn(" ", converter.safe_filename("Many words here"))
+
+    def test_ascii_filename_keeps_accented_title_metadata(self):
+        plan = converter.chapter_plan([
+            {"start_time": "0", "end_time": "1", "tags": {"title": "Vendée"}},
+            {"start_time": "1", "end_time": "2", "tags": {"title": "Imânus"}},
+        ])
+        self.assertEqual([item["filename"] for item in plan],
+                         ["01-Vendee.mp3", "02-Imanus.mp3"])
+        self.assertEqual([item["title"] for item in plan], ["Vendée", "Imânus"])
 
     def test_other_metadata_is_cleaned_and_capped(self):
         self.assertEqual(converter.clean_tag("A\x00\u202e B\ud800?\nC"), "A B ? C")
@@ -220,6 +232,25 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(self.destination.read_bytes(), b"existing MP3")
         self.assertEqual(list(self.root.glob(".m4b_to_mp3-*")), [])
 
+    def test_missing_staged_file_reports_concise_publication_error(self):
+        self.destination.write_bytes(b"existing MP3")
+        chapter = {"start": 0, "duration": 1, "index": 1, "title": "Chapter"}
+        details = {"settings": EncodingTests.settings(), "total": 1,
+                   "album": "Book", "artist": "Author", "year": "", "genre": ""}
+        success = subprocess.CompletedProcess(["ffmpeg"], 0, stderr="")
+        missing = FileNotFoundError(errno.ENOENT, "No such file or directory", "staged.mp3")
+        with patch.object(converter.subprocess, "run", return_value=success), \
+             patch.object(converter, "validate_mp3", return_value=(True, "healthy")), \
+             patch.object(converter, "publish_mp3", side_effect=missing), \
+             self.assertRaises(converter.ProcessingError) as raised:
+            converter.convert_chapter(self.root / "source.m4b", self.destination,
+                                      chapter, details, overwrite=True)
+        self.assertEqual(str(raised.exception),
+                         "MP3 publication failed: file or output folder missing")
+        self.assertIn("staged.mp3", raised.exception.details)
+        self.assertEqual(self.destination.read_bytes(), b"existing MP3")
+        self.assertEqual(list(self.root.glob(".m4b_to_mp3-*")), [])
+
     def test_encoder_arguments_follow_the_recorded_policy(self):
         chapter = {"start": 0, "duration": 1, "index": 1, "title": "Chapter"}
         settings = EncodingTests.settings()
@@ -336,33 +367,126 @@ class Mp3ValidationTests(unittest.TestCase):
 
 
 class ReportingTests(unittest.TestCase):
-    def test_live_progress_animates_stages_and_clears_before_logs(self):
+    def test_live_progress_updates_scheduled_rows_in_place(self):
         stream = io.StringIO()
         progress = converter.LiveProgress(stream, interval=60)
-        key = ("Book", 1)
+        first = ("Book", 1)
+        second = ("Book", 2)
         try:
-            progress.start(key, "Book/01-Chapter.mp3")
-            progress.stage(key, "Encoding")
-            with progress.lock:
-                progress.tick += 1
-                progress._draw_locked()
-            progress.stage(key, "Validating")
-            progress.emit("  [1/1] 01-Chapter.mp3 CREATE")
-            progress.finish(key)
+            with patch.object(converter.shutil, "get_terminal_size",
+                              return_value=os.terminal_size((80, 24))):
+                progress.queue(first, 1, 2, "01-Chapter.mp3")
+                progress.queue(second, 2, 2, "02-Chapter.mp3")
+                progress.start(first)
+                progress.stage(first, "Encoding")
+                with progress.lock:
+                    progress.tick += 1
+                    progress._draw_locked()
+                progress.stage(first, "Validating")
+                progress.complete(second, 2, 2, "02-Chapter.mp3", "KEEP")
+                progress.complete(first, 1, 2, "01-Chapter.mp3", "CREATE")
         finally:
             progress.close()
         output = stream.getvalue()
+        self.assertIn("QUEUED", output)
         self.assertIn("Checking", output)
         self.assertIn("Encoding", output)
         self.assertIn("Validating", output)
-        self.assertIn("\x1b[1A\r\x1b[J", output)
-        self.assertIn("01-Chapter.mp3 CREATE", output)
-        self.assertEqual(progress.shown, 0)
+        self.assertIn("\x1b[2A\r\x1b[2K", output)
+        self.assertIn("01-Chapter.mp3", output)
+        self.assertIn("CREATE", output)
+        self.assertEqual(output.count("\n"), 2)
+        self.assertEqual(progress.jobs, {})
+
+    def test_scrolled_off_chapter_gets_a_duplicate_final_line(self):
+        stream = io.StringIO()
+        progress = converter.LiveProgress(stream, interval=60)
+        try:
+            with patch.object(converter.shutil, "get_terminal_size",
+                              return_value=os.terminal_size((80, 3))):
+                for index in range(1, 4):
+                    progress.queue(index, index, 3, f"0{index}-Chapter.mp3")
+                before = stream.getvalue()
+                progress.stage(1, "Encoding")
+                self.assertEqual(stream.getvalue(), before)
+                progress.complete(1, 1, 3, "01-Chapter.mp3", "CREATE")
+        finally:
+            progress.close()
+        self.assertEqual(stream.getvalue().count("01-Chapter.mp3"), 2)
+        self.assertTrue(stream.getvalue().endswith("CREATE\n"))
+
+    def test_long_final_diagnostic_is_not_clipped(self):
+        stream = io.StringIO()
+        progress = converter.LiveProgress(stream, interval=60)
+        reason = "detail " * 30
+        try:
+            with patch.object(converter.shutil, "get_terminal_size",
+                              return_value=os.terminal_size((60, 10))):
+                progress.queue(1, 1, 2, "01-Chapter.mp3")
+                progress.queue(2, 2, 2, "02-Chapter.mp3")
+                progress.complete(1, 1, 2, "01-Chapter.mp3", "FAILED", reason)
+                before = stream.getvalue()
+                progress.stage(2, "Encoding")
+                self.assertIn("\x1b[", stream.getvalue()[len(before):])
+                progress.complete(2, 2, 2, "02-Chapter.mp3", "KEEP")
+        finally:
+            progress.close()
+        self.assertIn(reason.strip(), stream.getvalue().replace("\n", ""))
+        self.assertEqual(stream.getvalue().count("01-Chapter.mp3"), 3)
+
+    def test_late_book_lines_are_labeled_only_when_appended(self):
+        plain = io.StringIO()
+        output = converter.PlainProgress(plain)
+        output.book_header(20, "Earlier", 95)
+        output.complete(1, 1, 95, "01-First.mp3", "KEEP", book_number=20)
+        output.book_header(21, "Current", 10)
+        output.complete(2, 2, 95, "02-Late.mp3", "CREATE", book_number=20)
+        output.complete(3, 3, 10, "03-Current.mp3", "KEEP", book_number=21)
+        lines = plain.getvalue().splitlines()
+        self.assertTrue(any("[ 1/95]" in line and "Book 20" not in line for line in lines))
+        self.assertTrue(any("[Book 20  2/95]" in line for line in lines))
+        self.assertTrue(any("[ 3/10]" in line and "Book 21" not in line for line in lines))
+
+        terminal = io.StringIO()
+        progress = converter.LiveProgress(terminal, interval=60)
+        try:
+            with patch.object(converter.shutil, "get_terminal_size",
+                              return_value=os.terminal_size((80, 3))):
+                progress.book_header(20, "Earlier", 95)
+                progress.queue(1, 1, 95, "01-First.mp3", 20)
+                progress.book_header(21, "Current", 10)
+                progress.queue(2, 2, 95, "02-Late.mp3", 20)
+                progress.complete(1, 1, 95, "01-First.mp3", "KEEP", book_number=20)
+        finally:
+            progress.close()
+        self.assertIn("[Book 20  2/95]", terminal.getvalue())
+        self.assertIn("[Book 20  1/95]", terminal.getvalue())
+
+    def test_shared_job_tickets_admit_work_in_schedule_order(self):
+        limiter = converter.FixedJobs(1)
+        tickets = [limiter.reserve() for _ in range(3)]
+        started = []
+        threads = [threading.Thread(
+            target=lambda index=index: limiter.run(
+                lambda: started.append(index), lambda _result: (None, 0),
+                threading.Event(), tickets[index]))
+            for index in range(3)]
+        for thread in reversed(threads):
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(started, [0, 1, 2])
+        first = limiter.reserve()
+        second = limiter.reserve()
+        limiter.cancel(first)
+        self.assertEqual(limiter.run(lambda: "ready", lambda _result: (None, 0),
+                                     threading.Event(), second), "ready")
 
     def test_parallel_interrupt_reports_finished_work(self):
         stop = threading.Event()
         second_started = threading.Event()
-        reported = []
+        reported = {}
 
         def process(index):
             if index == 0:
@@ -373,17 +497,21 @@ class ReportingTests(unittest.TestCase):
                 self.assertTrue(stop.wait(timeout=10))
             return index
 
+        def report(index, outcome):
+            reported[index] = outcome
+
         with self.assertRaises(KeyboardInterrupt):
-            converter.run_chapter_jobs([0, 1, 2], process,
-                                       lambda _index, outcome: reported.append(outcome), 2, stop)
+            converter.run_chapter_jobs([0, 1, 2], process, report, 2, stop)
         self.assertTrue(stop.is_set())
-        self.assertIn(1, reported)
+        self.assertEqual(reported[0].action, "CANCELLED")
+        self.assertEqual(reported[1], 1)
 
     def test_parallel_jobs_take_next_chapter_when_slot_opens(self):
         started = [threading.Event() for _ in range(4)]
         release = [threading.Event() for _ in range(4)]
         result_reported = [threading.Event() for _ in range(4)]
         reported = []
+        scheduled = []
         failures = []
 
         def process(index):
@@ -394,7 +522,8 @@ class ReportingTests(unittest.TestCase):
         def run():
             try:
                 converter.run_chapter_jobs(range(4), process, report,
-                                           2, threading.Event())
+                                           2, threading.Event(),
+                                           scheduled=scheduled.append)
             except BaseException as error:
                 failures.append(error)
 
@@ -422,6 +551,7 @@ class ReportingTests(unittest.TestCase):
             runner.join(timeout=10)
         self.assertFalse(runner.is_alive())
         self.assertFalse(failures)
+        self.assertEqual(scheduled, [0, 1, 2, 3])
         self.assertEqual(reported[:2], [1, 0])
         self.assertEqual(sorted(reported), [0, 1, 2, 3])
 
