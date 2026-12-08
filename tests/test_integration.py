@@ -2,19 +2,22 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from tests.helpers import create_book, probe, run_cli, snapshot
+import m4b_to_mp3 as converter
+from tests.helpers import METADATA, create_book, probe, run_cli, snapshot
 
 
-AUDIO_TOOLS_AVAILABLE = all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe", "lame"))
+AUDIO_TOOLS_AVAILABLE = all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe"))
 
 
-@unittest.skipUnless(AUDIO_TOOLS_AVAILABLE, "FFmpeg, FFprobe, and LAME are required")
+@unittest.skipUnless(AUDIO_TOOLS_AVAILABLE, "FFmpeg and FFprobe are required")
 class ConverterIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -31,10 +34,11 @@ class ConverterIntegrationTests(unittest.TestCase):
         source = create_book(self.library, "Book A")
         output = source.parent / source.stem
         first = self.assert_success(source)
-        self.assertIn("Encoding: 01 - Opening Credits.mp3", first)
+        self.assertIn("01-Opening-Credits.mp3", first)
+        self.assertIn("CREATE", first)
         files = sorted(output.glob("*.mp3"))
         self.assertEqual([file.name for file in files], [
-            "01 - Opening Credits.mp3", "02 - Part - One.mp3",
+            "01-Opening-Credits.mp3", "02-Part-One.mp3",
         ])
         for track, file in enumerate(files, 1):
             metadata = probe(file)
@@ -43,20 +47,23 @@ class ConverterIntegrationTests(unittest.TestCase):
             self.assertEqual(tags["track"], f"{track}/2")
             self.assertEqual(tags["album"], "Fixture Book")
             self.assertEqual(tags["artist"], "Fixture Author")
+            self.assertEqual(json.loads(tags["encoding_policy"])["schema"], 1)
+            self.assertIn(b"TXXX", file.read_bytes()[:4096])
+            self.assertIn(b"ENCODING_POLICY", file.read_bytes()[:4096])
             self.assertEqual(metadata["streams"][0]["sample_rate"], "22050")
             self.assertEqual(metadata["streams"][0]["channels"], 1)
         before = snapshot(output)
         skipped = self.assert_success(source)
-        self.assertIn("Exists, skipping", skipped)
+        self.assertIn("KEEP", skipped)
         self.assertEqual(snapshot(output), before)
         replaced = self.assert_success(source, "--overwrite")
-        self.assertIn("Encoding: 01 - Opening Credits.mp3", replaced)
+        self.assertIn("RE-ENCODE", replaced)
 
     def test_sync_creates_skips_repairs_and_rebuilds_changed_source(self):
         first_source = create_book(self.library, "Book A")
         second_source = create_book(self.library, "Book B", ".mp4b")
         first = self.assert_success("--sync", self.library)
-        self.assertIn("Scanned 2 book(s)", first)
+        self.assertIn("Summary: 2 book(s)", first)
         first_output = first_source.parent / first_source.stem
         second_output = second_source.parent / second_source.stem
         self.assertEqual(len(list(first_output.glob("*.mp3"))), 2)
@@ -64,24 +71,24 @@ class ConverterIntegrationTests(unittest.TestCase):
         self.assertTrue((first_output / ".m4b_to_mp3_sync.json").is_file())
         before = snapshot(self.library)
         second = self.assert_success("--sync", self.library)
-        self.assertEqual(second.count("Up to date"), 2)
+        self.assertEqual(second.count("KEEP"), 4)
         self.assertEqual(
             {key: value for key, value in snapshot(self.library).items() if key.endswith(".mp3")},
             {key: value for key, value in before.items() if key.endswith(".mp3")},
         )
 
-        damaged = first_output / "01 - Opening Credits.mp3"
+        damaged = first_output / "01-Opening-Credits.mp3"
         damaged.write_bytes(b"broken MP3")
         other_book_before = snapshot(second_output)
         repaired = self.assert_success("--sync", self.library)
-        self.assertIn("Repairing 01 - Opening Credits.mp3", repaired)
+        self.assertIn("RE-ENCODE", repaired)
         self.assertGreater(damaged.stat().st_size, 1000)
         self.assertEqual(snapshot(second_output), other_book_before)
 
         source_stat = first_source.stat()
         os.utime(first_source, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns + 2_000_000_000))
         changed = self.assert_success("--sync", self.library)
-        self.assertEqual(changed.count("source or encoding changed"), 2)
+        self.assertEqual(changed.count("source changed"), 2)
 
     def test_book_directory_only_and_dry_run_changes_nothing(self):
         first_source = create_book(self.library, "Book A")
@@ -89,9 +96,9 @@ class ConverterIntegrationTests(unittest.TestCase):
         book_dir = first_source.parent
         before = snapshot(self.library)
         preview = self.assert_success("--sync", book_dir, "--dry-run")
-        self.assertIn("Scanned 1 book(s)", preview)
+        self.assertIn("Summary: 1 book(s)", preview)
         self.assertIn("Would create output folder", preview)
-        self.assertIn("Would create 01 - Opening Credits.mp3", preview)
+        self.assertIn("01-Opening-Credits.mp3", preview)
         self.assertNotIn("Book B/Book B.m4b", preview)
         self.assertEqual(snapshot(self.library), before)
         self.assertFalse((book_dir / first_source.stem).exists())
@@ -99,34 +106,34 @@ class ConverterIntegrationTests(unittest.TestCase):
         self.assert_success("--sync", book_dir)
         self.assertFalse((second_source.parent / second_source.stem).exists())
         preview_library = self.assert_success("--sync", self.library, "--dry-run")
-        self.assertIn("Scanned 2 book(s)", preview_library)
-        self.assertIn("Keep 01 - Opening Credits.mp3", preview_library)
-        self.assertIn("Would create 01 - Opening Credits.mp3", preview_library)
+        self.assertIn("Summary: 2 book(s)", preview_library)
+        self.assertIn("KEEP", preview_library)
+        self.assertIn("CREATE", preview_library)
 
     def test_verify_catches_damage_even_with_unchanged_size_and_mtime(self):
         source = create_book(self.library, "Book A")
         self.assert_success("--sync", source.parent)
-        mp3 = source.parent / source.stem / "01 - Opening Credits.mp3"
+        mp3 = source.parent / source.stem / "01-Opening-Credits.mp3"
         original_stat = mp3.stat()
         mp3.write_bytes(b"\0" * original_stat.st_size)
         os.utime(mp3, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
         damaged_contents = mp3.read_bytes()
         fast = self.assert_success("--sync", source.parent)
-        self.assertIn("Up to date", fast)
-        self.assertEqual(mp3.read_bytes(), damaged_contents)
+        self.assertIn("RE-ENCODE", fast)
+        self.assertNotEqual(mp3.read_bytes(), damaged_contents)
         before_preview = snapshot(self.library)
         preview = self.assert_success("--sync", source.parent, "--verify", "--dry-run")
-        self.assertIn("Would repair 01 - Opening Credits.mp3", preview)
+        self.assertIn("KEEP", preview)
         self.assertEqual(snapshot(self.library), before_preview)
         repaired = self.assert_success("--sync", source.parent, "--verify")
-        self.assertIn("Repairing 01 - Opening Credits.mp3", repaired)
+        self.assertIn("KEEP", repaired)
         self.assertNotEqual(mp3.read_bytes(), damaged_contents)
 
-    def test_wrong_encoding_and_obsolete_tracked_file_are_repaired(self):
+    def test_wrong_encoding_and_obsolete_generated_files_are_repaired(self):
         source = create_book(self.library, "Book A")
         self.assert_success("--sync", source.parent)
         output = source.parent / source.stem
-        mp3 = output / "01 - Opening Credits.mp3"
+        mp3 = output / "01-Opening-Credits.mp3"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-t", "1.2",
              "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k", str(mp3)],
@@ -134,6 +141,10 @@ class ConverterIntegrationTests(unittest.TestCase):
         )
         obsolete = output / "00 - Old Chapter.mp3"
         obsolete.write_bytes(b"old generated chapter")
+        untracked = output / "03 - What?.mp3"
+        untracked.write_bytes(b"edited output from an old naming rule")
+        unrelated = output / "notes.mp3"
+        unrelated.write_bytes(b"user file")
         record_path = output / ".m4b_to_mp3_sync.json"
         record = json.loads(record_path.read_text())
         stat = obsolete.stat()
@@ -141,13 +152,326 @@ class ConverterIntegrationTests(unittest.TestCase):
         record_path.write_text(json.dumps(record))
         before = snapshot(self.library)
         preview = self.assert_success("--sync", source.parent, "--dry-run")
-        self.assertIn("Would repair 01 - Opening Credits.mp3", preview)
+        self.assertIn("RE-ENCODE", preview)
         self.assertIn("Would remove obsolete chapter: 00 - Old Chapter.mp3", preview)
+        self.assertIn("Would remove obsolete chapter: 03 - What?.mp3", preview)
+        self.assertNotIn("Would remove obsolete chapter: notes.mp3", preview)
+        self.assertIn("2 would remove", preview)
         self.assertEqual(snapshot(self.library), before)
         real = self.assert_success("--sync", source.parent)
-        self.assertIn("Repairing 01 - Opening Credits.mp3", real)
+        self.assertIn("RE-ENCODE", real)
+        self.assertIn("2 removed", real)
         self.assertFalse(obsolete.exists())
+        self.assertFalse(untracked.exists())
+        self.assertEqual(unrelated.read_bytes(), b"user file")
         self.assertEqual(probe(mp3)["streams"][0]["channels"], 1)
+
+    def test_sync_removes_chapter_removed_from_source(self):
+        source = create_book(self.library, "Book A")
+        self.assert_success("--sync", source.parent)
+        output = source.parent / source.stem
+        old_second = output / "02-Part-One.mp3"
+        self.assertTrue(old_second.exists())
+        metadata = source.parent / "one.ffmetadata"
+        metadata.write_text("FFMETADATA1\nalbum=Fixture Book\nartist=Fixture Author\n"
+                            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2400\ntitle=Opening Credits\n")
+        replacement = source.parent / "replacement.m4b"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=2.4:sample_rate=22050",
+                        "-f", "ffmetadata", "-i", str(metadata), "-map", "0:a",
+                        "-map_metadata", "1", "-c:a", "aac", "-b:a", "64k",
+                        "-f", "mp4", str(replacement)],
+                       check=True, capture_output=True, text=True)
+        os.replace(replacement, source)
+        preview = self.assert_success("--sync", source.parent, "--dry-run")
+        self.assertIn("Would remove obsolete chapter: 02-Part-One.mp3", preview)
+        self.assertTrue(old_second.exists())
+        run = self.assert_success("--sync", source.parent)
+        self.assertIn("Removed obsolete chapter: 02-Part-One.mp3", run)
+        self.assertIn("1 removed", run)
+        self.assertFalse(old_second.exists())
+        self.assertEqual(len(list(output.glob("*.mp3"))), 1)
+
+    def test_policy_tag_migration_mismatch_and_idempotence(self):
+        source = create_book(self.library, "Book A")
+        self.assert_success("--sync", source.parent)
+        mp3 = source.parent / source.stem / "01-Opening-Credits.mp3"
+        original_policy = probe(mp3)["format"]["tags"]["ENCODING_POLICY"]
+        wrong = json.loads(original_policy)
+        wrong["bitrate"] = 64
+        for value in (None, "not JSON", json.dumps(wrong)):
+            with self.subTest(value=value):
+                staged = mp3.with_name("staged.mp3")
+                command = ["ffmpeg", "-v", "error", "-y", "-i", str(mp3),
+                           "-map", "0:a:0", "-c", "copy"]
+                if value is None:
+                    command += ["-map_metadata", "-1"]
+                else:
+                    command += ["-metadata", f"ENCODING_POLICY={value}"]
+                subprocess.run(command + [str(staged)], check=True,
+                               capture_output=True, text=True)
+                os.replace(staged, mp3)
+                result = self.assert_success("--sync", source.parent)
+                self.assertIn("RE-ENCODE", result)
+                self.assertEqual(probe(mp3)["format"]["tags"]["ENCODING_POLICY"],
+                                 original_policy)
+                unchanged = snapshot(source.parent / source.stem)
+                repeat = self.assert_success("--sync", source.parent)
+                self.assertIn("KEEP", repeat)
+                self.assertEqual(snapshot(source.parent / source.stem), unchanged)
+
+    def test_short_chapters_encode_and_validate(self):
+        book_dir = self.library / "Short"
+        book_dir.mkdir()
+        source = book_dir / "Short.m4b"
+        metadata = book_dir / "chapters.txt"
+        metadata.write_text("FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=80\ntitle=Flash\n"
+                            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=80\nEND=160\ntitle=Blink\n")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=0.2:sample_rate=22050",
+                        "-f", "ffmetadata", "-i", str(metadata), "-map", "0:a",
+                        "-map_metadata", "1", "-c:a", "aac", "-b:a", "64k",
+                        "-f", "mp4", str(source)], check=True, capture_output=True, text=True)
+        first = self.assert_success("--sync", book_dir)
+        self.assertIn("2 created", first)
+        second = self.assert_success("--sync", book_dir, "--verify")
+        self.assertIn("2 kept", second)
+
+    def test_suspect_chapter_title_gets_safe_filename(self):
+        book_dir = self.library / "Suspect"
+        book_dir.mkdir()
+        source = book_dir / "Suspect.m4b"
+        metadata = book_dir / "chapters.ffmetadata"
+        metadata.write_text("FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\n"
+                            "START=0\nEND=1200\ntitle=What? <Now>\n")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=1.2:sample_rate=22050",
+                        "-f", "ffmetadata", "-i", str(metadata), "-map", "0:a",
+                        "-map_metadata", "1", "-c:a", "aac", "-b:a", "64k",
+                        "-f", "mp4", str(source)], check=True, capture_output=True, text=True)
+        self.assertIn("1 created", self.assert_success("--sync", book_dir))
+        files = list((book_dir / source.stem).glob("*.mp3"))
+        self.assertEqual([item.name for item in files], ["01-What-Now.mp3"])
+        self.assertEqual(probe(files[0])["format"]["tags"]["title"], "What? <Now>")
+        legacy = files[0].with_name("01 - What? <Now>.mp3")
+        os.replace(files[0], legacy)
+        manifest_path = files[0].parent / converter.MANIFEST_NAME
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"][legacy.name] = manifest["files"].pop(files[0].name)
+        manifest_path.write_text(json.dumps(manifest))
+        preview = self.assert_success("--sync", book_dir, "--dry-run")
+        self.assertIn("Would remove obsolete chapter: 01 - What? <Now>.mp3", preview)
+        self.assertTrue(legacy.exists())
+        self.assertIn("Removed obsolete chapter: 01 - What? <Now>.mp3",
+                      self.assert_success("--sync", book_dir))
+        self.assertFalse(legacy.exists())
+        self.assertTrue(files[0].exists())
+        before = snapshot(files[0].parent)
+        self.assertIn("1 kept", self.assert_success("--sync", book_dir))
+        self.assertEqual(snapshot(files[0].parent), before)
+
+    def test_source_metadata_is_selected_and_chapter_title_is_exact(self):
+        book_dir = self.library / "Metadata"
+        book_dir.mkdir()
+        source = book_dir / "Metadata.m4b"
+        metadata = book_dir / "source.ffmetadata"
+        original_title = "  What?  Next!  "
+        metadata.write_text(
+            "FFMETADATA1\ntitle=Source Book\nalbum=Album Name\nartist=Reader\n"
+            "album_artist=Album Creator\ncomposer=Composer\npublisher=Publisher\n"
+            "copyright=2026 Holder\nauthor=Author\nnarrator=Narrator\n"
+            "purchase_id=PRIVATE-ID\ncomment=Private note\ntrack=8/8\n"
+            "date=2024-05-06\ngenre=Audiobook\n[CHAPTER]\nTIMEBASE=1/1000\n"
+            f"START=0\nEND=1200\ntitle={original_title}\n")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=1.2:sample_rate=22050",
+                        "-f", "ffmetadata", "-i", str(metadata), "-map", "0:a",
+                        "-map_metadata", "1", "-movflags", "use_metadata_tags",
+                        "-c:a", "aac", "-b:a", "64k", "-f", "mp4", str(source)],
+                       check=True, capture_output=True, text=True)
+        self.assertIn("1 created", self.assert_success("--sync", book_dir))
+        mp3 = book_dir / source.stem / "01-What-Next.mp3"
+        tags = {key.lower(): value for key, value in probe(mp3)["format"]["tags"].items()}
+        self.assertEqual(tags["title"], original_title)
+        self.assertEqual(tags["track"], "1/1")
+        self.assertEqual(tags["album"], "Album Name")
+        self.assertEqual(tags["artist"], "Reader")
+        self.assertEqual(tags["date"], "2024")
+        for key, value in {"album_artist": "Album Creator", "composer": "Composer",
+                           "publisher": "Publisher", "copyright": "2026 Holder",
+                           "author": "Author", "narrator": "Narrator"}.items():
+            self.assertEqual(tags[key], value)
+        self.assertNotIn("purchase_id", tags)
+        self.assertNotIn("comment", tags)
+        self.assertNotIn("language", tags)  # MP4's undefined-language marker is omitted.
+        self.assertIn("1 kept", self.assert_success("--sync", book_dir))
+        staged = mp3.with_name("staged.mp3")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(mp3),
+                        "-map", "0:a:0", "-c", "copy", "-metadata",
+                        "purchase_id=PRIVATE-ID", str(staged)],
+                       check=True, capture_output=True, text=True)
+        os.replace(staged, mp3)
+        repaired = self.assert_success("--sync", book_dir)
+        self.assertIn("RE-ENCODE", repaired)
+        self.assertNotIn("purchase_id", {key.lower() for key in probe(mp3)["format"]["tags"]})
+
+    def test_malformed_chapter_title_is_cleaned_without_stopping_book(self):
+        book_dir = self.library / "Dirty Title"
+        book_dir.mkdir()
+        source = book_dir / "Dirty Title.m4b"
+        metadata = book_dir / "source.ffmetadata"
+        metadata.write_text("FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\n"
+                            "START=0\nEND=1200\ntitle=Safe\u202eTitle\n"
+                            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=1200\nEND=2400\n"
+                            "title=Normal Chapter\n")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=2.4:sample_rate=22050",
+                        "-f", "ffmetadata", "-i", str(metadata), "-map", "0:a",
+                        "-map_metadata", "1", "-c:a", "aac", "-b:a", "64k",
+                        "-f", "mp4", str(source)], check=True, capture_output=True, text=True)
+        output = self.assert_success("--sync", book_dir)
+        self.assertIn("title metadata cleaned", output)
+        self.assertIn("2 created", output)
+        first = book_dir / source.stem / "01-Safe-Title.mp3"
+        self.assertEqual(probe(first)["format"]["tags"]["title"], "Safe Title")
+        self.assertTrue((book_dir / source.stem / "02-Normal-Chapter.mp3").exists())
+        self.assertIn("2 kept", self.assert_success("--sync", book_dir))
+
+    def test_lossless_source_records_vbr_policy(self):
+        book_dir = self.library / "Lossless"
+        book_dir.mkdir()
+        source = book_dir / "Lossless.m4b"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=2.4:sample_rate=44100",
+                        "-f", "ffmetadata", "-i", str(METADATA), "-map", "0:a",
+                        "-map_metadata", "1", "-c:a", "alac", "-f", "mp4", str(source)],
+                       check=True, capture_output=True, text=True)
+        self.assertIn("2 created", self.assert_success("--sync", book_dir))
+        mp3 = book_dir / source.stem / "01-Opening-Credits.mp3"
+        policy = json.loads(probe(mp3)["format"]["tags"]["ENCODING_POLICY"])
+        self.assertEqual((policy["mode"], policy["bitrate"], policy["vbr_quality"]),
+                         ("vbr", None, 2))
+        self.assertIn("2 kept", self.assert_success("--sync", book_dir, "--verify"))
+
+    def test_embedded_cover_appears_only_on_first_chapter(self):
+        book_dir = self.library / "Cover"
+        book_dir.mkdir()
+        cover = book_dir / "cover.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=blue:s=64x64:d=1", "-frames:v", "1", str(cover)],
+                       check=True, capture_output=True, text=True)
+        source = book_dir / "Cover.m4b"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=2.4:sample_rate=22050",
+                        "-i", str(cover), "-f", "ffmetadata", "-i", str(METADATA),
+                        "-map", "0:a", "-map", "1:v", "-map_metadata", "2",
+                        "-c:a", "aac", "-b:a", "64k", "-c:v", "png",
+                        "-disposition:v:0", "attached_pic", "-f", "mp4", str(source)],
+                       check=True, capture_output=True, text=True)
+        self.assertIsNotNone(converter.book_details(source)["cover_index"])
+        self.assertIn("2 created", self.assert_success("--sync", book_dir))
+        output = book_dir / source.stem
+        first = output / "01-Opening-Credits.mp3"
+        second = output / "02-Part-One.mp3"
+
+        def has_cover(path):
+            return any(stream.get("disposition", {}).get("attached_pic") == 1
+                       for stream in probe(path)["streams"])
+
+        self.assertTrue(has_cover(first))
+        self.assertIn(b"APIC", first.read_bytes()[:4096])
+        self.assertFalse(has_cover(second))
+        self.assertIn("2 kept", self.assert_success("--sync", book_dir, "--verify"))
+
+        staged = output / "staged.mp3"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(first),
+                        "-map", "0:a:0", "-c:a", "copy", str(staged)],
+                       check=True, capture_output=True, text=True)
+        os.replace(staged, first)
+        self.assertFalse(has_cover(first))
+        self.assertIn("RE-ENCODE", self.assert_success("--sync", book_dir))
+        self.assertTrue(has_cover(first))
+
+    def test_jpeg_cover_is_copied_without_reencoding_image(self):
+        book_dir = self.library / "Jpeg Cover"
+        book_dir.mkdir()
+        cover = book_dir / "cover.jpg"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=green:s=64x64:d=1", "-frames:v", "1", str(cover)],
+                       check=True, capture_output=True, text=True)
+        source = book_dir / "Jpeg Cover.m4b"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=2.4:sample_rate=22050",
+                        "-i", str(cover), "-f", "ffmetadata", "-i", str(METADATA),
+                        "-map", "0:a", "-map", "1:v", "-map_metadata", "2",
+                        "-c:a", "aac", "-b:a", "64k", "-c:v", "copy",
+                        "-disposition:v:0", "attached_pic", "-f", "mp4", str(source)],
+                       check=True, capture_output=True, text=True)
+        self.assertIn("2 created", self.assert_success("--sync", book_dir))
+        first = book_dir / source.stem / "01-Opening-Credits.mp3"
+        second = book_dir / source.stem / "02-Part-One.mp3"
+        self.assertEqual(next(stream["codec_name"] for stream in probe(first)["streams"]
+                              if stream.get("codec_type") == "video"), "mjpeg")
+        self.assertFalse(any(stream.get("codec_type") == "video" for stream in probe(second)["streams"]))
+
+    def test_cover_moves_to_first_successful_chapter_after_failure(self):
+        book_dir = self.library / "Cover Recovery"
+        book_dir.mkdir()
+        cover = book_dir / "cover.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=red:s=64x64:d=1", "-frames:v", "1", str(cover)],
+                       check=True, capture_output=True, text=True)
+        source = book_dir / "Cover Recovery.m4b"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=2.4:sample_rate=22050",
+                        "-i", str(cover), "-f", "ffmetadata", "-i", str(METADATA),
+                        "-map", "0:a", "-map", "1:v", "-map_metadata", "2",
+                        "-c:a", "aac", "-b:a", "64k", "-c:v", "png",
+                        "-disposition:v:0", "attached_pic", "-f", "mp4", str(source)],
+                       check=True, capture_output=True, text=True)
+        original_convert = converter.convert_chapter
+
+        def fail_first(book, destination, chapter, details, overwrite=True):
+            if chapter["index"] == 1:
+                raise converter.ProcessingError("Test encode failure")
+            return original_convert(book, destination, chapter, details, overwrite)
+
+        stats = converter.RunStats()
+        with patch.object(converter, "convert_chapter", side_effect=fail_first):
+            converter.sync_book(source, stats=stats)
+        self.assertEqual((stats.failed, stats.created), (1, 1))
+        output = book_dir / source.stem
+        second = output / "02-Part-One.mp3"
+        self.assertTrue(any(stream.get("disposition", {}).get("attached_pic") == 1
+                            for stream in probe(second)["streams"]))
+        recovered = self.assert_success("--sync", book_dir)
+        self.assertIn("1 created", recovered)
+        self.assertIn("1 re-encoded", recovered)
+        first = output / "01-Opening-Credits.mp3"
+        self.assertTrue(any(stream.get("disposition", {}).get("attached_pic") == 1
+                            for stream in probe(first)["streams"]))
+        self.assertFalse(any(stream.get("codec_type") == "video" for stream in probe(second)["streams"]))
+
+    def test_chapter_failure_continues_and_keeps_manifest_unmodified(self):
+        source = create_book(self.library, "Book A")
+        output = source.parent / source.stem
+        output.mkdir()
+        stale = output / "99 - Old.mp3"
+        stale.write_bytes(b"last usable copy")
+        original = converter.convert_chapter
+
+        def fail_first(book, destination, chapter, details, overwrite=True):
+            if chapter["index"] == 1:
+                raise converter.ProcessingError("FFmpeg exited with code 7", "encoder failed")
+            return original(book, destination, chapter, details, overwrite)
+
+        stats = converter.RunStats()
+        with patch.object(converter, "convert_chapter", side_effect=fail_first):
+            converter.sync_book(source, stats=stats)
+        self.assertEqual((stats.failed, stats.created), (1, 1))
+        self.assertFalse((output / converter.MANIFEST_NAME).exists())
+        self.assertTrue((output / "02-Part-One.mp3").exists())
+        self.assertEqual(stale.read_bytes(), b"last usable copy")
 
     def test_failure_in_one_book_does_not_stop_others(self):
         valid = create_book(self.library, "Good")
@@ -155,10 +479,21 @@ class ConverterIntegrationTests(unittest.TestCase):
         bad_dir.mkdir()
         (bad_dir / "Bad.m4b").write_bytes(b"not an audiobook")
         result = run_cli("--sync", self.library)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 1)
         self.assertIn("1 failed", result.stdout)
-        self.assertIn("Failed:", result.stderr)
-        self.assertTrue((valid.parent / valid.stem / "01 - Opening Credits.mp3").is_file())
+        self.assertIn("Errors (showing first 1 of 1)", result.stdout)
+        self.assertTrue((valid.parent / valid.stem / "01-Opening-Credits.mp3").is_file())
+
+    def test_source_files_sharing_an_output_folder_are_skipped(self):
+        first = create_book(self.library, "Collision")
+        shutil.copy2(first, first.with_suffix(".mp4b"))
+        other = create_book(self.library, "Independent")
+        result = run_cli("--sync", self.library)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("2 failed", result.stdout)
+        self.assertIn("Multiple source books share the same output folder", result.stdout)
+        self.assertFalse((first.parent / first.stem).exists())
+        self.assertTrue((other.parent / other.stem / "01-Opening-Credits.mp3").is_file())
 
     def test_single_file_dry_run_and_custom_output(self):
         source = create_book(self.library, "Book A")
@@ -166,13 +501,15 @@ class ConverterIntegrationTests(unittest.TestCase):
         before = snapshot(self.library)
         preview = self.assert_success(source, "-o", output, "--dry-run")
         self.assertIn("Would create output folder", preview)
-        self.assertIn("Would create: 01 - Opening Credits.mp3", preview)
+        self.assertIn("01-Opening-Credits.mp3", preview)
+        self.assertIn("CREATE", preview)
         self.assertEqual(snapshot(self.library), before)
         self.assertFalse(output.exists())
         self.assert_success(source, "-o", output)
         before_replace = snapshot(self.library)
         replace_preview = self.assert_success(source, "-o", output, "--overwrite", "--dry-run")
-        self.assertIn("Would replace: 01 - Opening Credits.mp3", replace_preview)
+        self.assertIn("01-Opening-Credits.mp3", replace_preview)
+        self.assertIn("RE-ENCODE", replace_preview)
         self.assertEqual(snapshot(self.library), before_replace)
 
     def test_failed_encoder_preserves_existing_mp3_and_cleans_temporary_files(self):
@@ -182,13 +519,17 @@ class ConverterIntegrationTests(unittest.TestCase):
         before = snapshot(output)
         fake_bin = Path(self.temporary.name) / "fake-bin"
         fake_bin.mkdir()
-        fake_lame = fake_bin / "lame"
-        fake_lame.write_text("#!/bin/sh\nexit 7\n")
-        fake_lame.chmod(0o755)
+        fake_ffmpeg = fake_bin / "ffmpeg"
+        real_ffmpeg = shlex.quote(shutil.which("ffmpeg"))
+        fake_ffmpeg.write_text("#!/bin/sh\n"
+                               f"if [ \"$2\" = '-h' ]; then exec {real_ffmpeg} \"$@\"; fi\n"
+                               "echo 'encoder failed' >&2\nexit 7\n")
+        fake_ffmpeg.chmod(0o755)
         environment = {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]}
-        failed = run_cli(source, "--overwrite", env=environment)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("Conversion failed", failed.stderr)
+        failed = run_cli(source, "--overwrite", "--verbose", env=environment)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("FAILED", failed.stdout)
+        self.assertIn("encoder failed", failed.stderr)
         self.assertEqual(snapshot(output), before)
         self.assertEqual(list(output.glob(".m4b_to_mp3-*")), [])
 

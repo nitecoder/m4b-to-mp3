@@ -7,6 +7,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import unicodedata
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -19,10 +20,58 @@ PROBE_FIXTURE = Path(__file__).parent / "data" / "mp3_probe.json"
 
 class NamingTests(unittest.TestCase):
     def test_safe_filename_preserves_readable_title(self):
-        self.assertEqual(converter.safe_filename("Part / One"), "Part - One")
+        self.assertEqual(converter.safe_filename("Part / One"), "Part-One")
         self.assertEqual(converter.safe_filename("A\u0301"), "\u00c1")
         self.assertEqual(converter.safe_filename("..."), "Untitled")
         self.assertLessEqual(len(converter.safe_filename("x" * 300)), 180)
+
+    def test_filename_rejects_punctuation_controls_and_invalid_unicode(self):
+        self.assertEqual(converter.safe_filename("What?"), "What")
+        self.assertEqual(converter.safe_filename("What's * next?"), "What-s-next")
+        self.assertEqual(converter.safe_filename("A\u202eB\u200bC\ud800"), "A-B-C")
+        self.assertEqual(converter.safe_filename("😀???"), "Untitled")
+        self.assertEqual(converter.safe_filename("Ｆｕｌｌｗｉｄｔｈ？"), "Fullwidth")
+        long_name = converter.safe_filename("漢字" * 100)
+        self.assertLessEqual(len(long_name.encode("utf-8")), converter.MAX_CHAPTER_STEM_BYTES)
+        self.assertTrue(all(unicodedata.category(char)[0] in {"L", "N", "M"}
+                            or char in "-_" for char in long_name))
+        self.assertNotIn(" ", converter.safe_filename("Many words here"))
+
+    def test_other_metadata_is_cleaned_and_capped(self):
+        self.assertEqual(converter.clean_tag("A\x00\u202e B\ud800?\nC"), "A B ? C")
+        self.assertLessEqual(len(converter.clean_tag("漢" * 500).encode("utf-8")),
+                             converter.MAX_TAG_BYTES)
+        plan = converter.chapter_plan([
+            {"start_time": "0", "end_time": "1", "tags": {"title": "What?"}},
+            {"start_time": "1", "end_time": "2", "tags": {"title": "What"}},
+        ])
+        self.assertEqual([item["filename"] for item in plan],
+                         ["01-What.mp3", "02-What.mp3"])
+
+    def test_chapter_title_is_preserved_or_repaired(self):
+        original = "  What?  Next!  "
+        plan = converter.chapter_plan([
+            {"start_time": "0", "end_time": "1", "tags": {"title": original}},
+            {"start_time": "1", "end_time": "2", "tags": {"title": "Bad\x00Title"}},
+            {"start_time": "2", "end_time": "3", "tags": {"title": "\ud800"}},
+            {"start_time": "3", "end_time": "4", "tags": {"title": "X" * (converter.MAX_CHAPTER_TAG_BYTES + 1)}},
+            {"start_time": "4", "end_time": "5", "tags": {"title": "A\u202eB"}},
+            {"start_time": "5", "end_time": "6", "tags": {"title": "A\nB"}},
+            {"start_time": "6", "end_time": "7", "tags": {"title": "A\u2028B"}},
+        ])
+        self.assertEqual(plan[0]["title"], original)
+        self.assertEqual(plan[0]["filename"], "01-What-Next.mp3")
+        self.assertNotIn("title_cleaned", plan[0])
+        self.assertEqual([item["title"] for item in plan[1:3]],
+                         ["Bad Title", "Chapter 3"])
+        self.assertEqual(len(plan[3]["title"].encode("utf-8")), converter.MAX_CHAPTER_TAG_BYTES)
+        self.assertEqual([item["title"] for item in plan[4:]], ["A B"] * 3)
+        self.assertTrue(all(item.get("title_cleaned") for item in plan[1:]))
+        self.assertTrue(all("error" not in item for item in plan))
+
+    def test_chapter_title_preserves_valid_unicode_joiners(self):
+        title = "👩\u200d👩\u200d👧 and می\u200cروم"
+        self.assertEqual(converter.clean_chapter_title(title, 1), title)
 
     def test_chapter_plan_uses_titles_and_zero_padded_numbers(self):
         chapters = [
@@ -32,25 +81,24 @@ class NamingTests(unittest.TestCase):
         ]
         plan = converter.chapter_plan(chapters)
         self.assertEqual([item["filename"] for item in plan], [
-            "01 - Opening.mp3", "02 - Part - One.mp3", "03 - Chapter 3.mp3",
+            "01-Opening.mp3", "02-Part-One.mp3", "03-Chapter-3.mp3",
         ])
         many = converter.chapter_plan([
             {"start_time": str(index), "end_time": str(index + 1)}
             for index in range(101)
         ])
-        self.assertEqual(many[-1]["filename"], "101 - Chapter 101.mp3")
+        self.assertEqual(many[-1]["filename"], "101-Chapter-101.mp3")
 
     def test_invalid_chapter_timing_is_rejected_or_skipped(self):
-        with patch("builtins.print"):
-            plan = converter.chapter_plan([
-                {"start_time": "0", "end_time": "1"},
-                {"start_time": "1", "end_time": "1"},
-            ])
-        self.assertEqual(len(plan), 1)
-        with self.assertRaisesRegex(ValueError, "invalid timestamps"):
-            converter.chapter_plan([{"start_time": "bad", "end_time": "1"}])
-        with patch("builtins.print"), self.assertRaisesRegex(ValueError, "No chapters"):
-            converter.chapter_plan([{"start_time": "1", "end_time": "1"}])
+        plan = converter.chapter_plan([
+            {"start_time": "0", "end_time": "1"},
+            {"start_time": "1", "end_time": "1"},
+            {"start_time": "bad", "end_time": "2"},
+        ])
+        self.assertEqual(len(plan), 3)
+        self.assertNotIn("error", plan[0])
+        self.assertEqual([item["error"] for item in plan[1:]],
+                         ["Invalid chapter timestamps"] * 2)
 
 
 class EncodingTests(unittest.TestCase):
@@ -62,7 +110,7 @@ class EncodingTests(unittest.TestCase):
         }]}
         return converter.select_encoding_settings(metadata)
 
-    def test_codec_profiles_choose_expected_lame_quality(self):
+    def test_codec_profiles_choose_expected_policy_bitrate(self):
         cases = [
             ("aac", "LC", "64000", 96),
             ("aac", "HE-AAC", "32000", 64),
@@ -71,18 +119,19 @@ class EncodingTests(unittest.TestCase):
         for codec, profile, bitrate, target in cases:
             with self.subTest(codec=codec, profile=profile):
                 settings = self.settings(codec, profile, bitrate, "44100", 2)
-                self.assertEqual(settings["target_bitrate"], target)
-                self.assertEqual(settings["quality_args"], ["--abr", str(target)])
+                self.assertEqual(settings["policy"]["bitrate"], target)
+                self.assertEqual(settings["policy"]["mode"], "abr")
 
     def test_lossless_missing_bitrate_and_audio_layout(self):
         lossless = self.settings("alac", "", "512000", "44100", 2)
-        self.assertEqual(lossless["quality_args"], ["-V", "2"])
-        self.assertIsNone(lossless["target_bitrate"])
+        self.assertEqual(lossless["policy"]["mode"], "vbr")
+        self.assertEqual(lossless["policy"]["vbr_quality"], 2)
+        self.assertIsNone(lossless["policy"]["bitrate"])
         fallback = self.settings(bitrate="N/A")
-        self.assertEqual(fallback["target_bitrate"], 96)
+        self.assertEqual(fallback["policy"]["bitrate"], 96)
         layout = self.settings(rate="44117", channels=6)
-        self.assertEqual((layout["sample_rate"], layout["channels"], layout["mode"]),
-                         (44100, 2, "j"))
+        self.assertEqual((layout["policy"]["sample_rate"], layout["policy"]["channels"],
+                          layout["policy"]["channel_mode"]), (44100, 2, "joint_stereo"))
 
     def test_missing_audio_properties_fail_clearly(self):
         with self.assertRaisesRegex(ValueError, "No readable audio"):
@@ -156,6 +205,39 @@ class PublishingTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 converter.publish_mp3(self.temporary_mp3, self.destination, False)
 
+    def test_failed_staged_validation_preserves_existing_file(self):
+        self.destination.write_bytes(b"existing MP3")
+        chapter = {"start": 0, "duration": 1, "index": 1, "title": "Chapter"}
+        details = {"settings": EncodingTests.settings(), "total": 1,
+                   "album": "Book", "artist": "Author", "year": "", "genre": ""}
+        success = subprocess.CompletedProcess(["ffmpeg"], 0, stderr="")
+        with patch.object(converter.subprocess, "run", return_value=success), \
+             patch.object(converter, "validate_mp3", return_value=(False, "duration mismatch")), \
+             self.assertRaisesRegex(converter.ProcessingError, "failed validation"):
+            converter.convert_chapter(self.root / "source.m4b", self.destination,
+                                      chapter, details, overwrite=True)
+        self.assertEqual(self.destination.read_bytes(), b"existing MP3")
+        self.assertEqual(list(self.root.glob(".m4b_to_mp3-*")), [])
+
+    def test_encoder_arguments_follow_the_recorded_policy(self):
+        chapter = {"start": 0, "duration": 1, "index": 1, "title": "Chapter"}
+        settings = EncodingTests.settings()
+        policy = dict(settings["policy"], bitrate=64, sample_rate=16000)
+        settings["policy"] = policy
+        details = {"settings": settings, "total": 1, "album": "Book", "artist": "Author",
+                   "year": "", "genre": ""}
+        success = subprocess.CompletedProcess(["ffmpeg"], 0, stderr="")
+        with patch.object(converter.subprocess, "run", return_value=success) as runner, \
+             patch.object(converter, "validate_mp3", return_value=(True, "healthy")), \
+             patch.object(converter, "publish_mp3", return_value=True):
+            converter.convert_chapter(self.root / "source.m4b", self.destination,
+                                      chapter, details)
+        command = runner.call_args.args[0]
+        self.assertEqual(command[command.index("-b:a") + 1], "64k")
+        self.assertEqual(command[command.index("-ar") + 1], "16000")
+        self.assertEqual(command[command.index("-ac") + 1], "1")
+        self.assertIn(f"ENCODING_POLICY={converter.policy_json(policy)}", command)
+
 
 class Mp3ValidationTests(unittest.TestCase):
     def setUp(self):
@@ -167,8 +249,10 @@ class Mp3ValidationTests(unittest.TestCase):
         self.chapter = {"title": "Opening Credits", "index": 1, "duration": 1.2}
         self.details = {
             "total": 2, "album": "Fixture Book", "artist": "Fixture Author",
-            "settings": {"sample_rate": 22050, "channels": 1, "target_bitrate": 80},
+            "settings": EncodingTests.settings(),
         }
+        self.probe["format"]["tags"]["ENCODING_POLICY"] = converter.policy_json(
+            self.details["settings"]["policy"])
 
     def validate(self, data=None, decode_status=0):
         data = self.probe if data is None else data
@@ -188,12 +272,11 @@ class Mp3ValidationTests(unittest.TestCase):
     def test_wrong_encoding_duration_and_tags_are_detected(self):
         cases = [
             (lambda item: item["streams"][0].update(codec_name="aac"), "codec"),
-            (lambda item: item["streams"][0].update(sample_rate="44100"), "sample rate"),
-            (lambda item: item["streams"][0].update(channels=2), "channel count"),
-            (lambda item: item["streams"][0].update(bit_rate="32000"), "bitrate"),
             (lambda item: item["format"].update(duration="0.1"), "duration"),
             (lambda item: item["format"]["tags"].update(title="Wrong"), "title tag"),
             (lambda item: item["format"]["tags"].update(track="2/2"), "track tag"),
+            (lambda item: item["format"]["tags"].pop("ENCODING_POLICY"), "policy tag missing"),
+            (lambda item: item["format"]["tags"].update(ENCODING_POLICY="bad"), "policy tag malformed"),
         ]
         for mutate, expected in cases:
             with self.subTest(expected=expected):
@@ -202,6 +285,18 @@ class Mp3ValidationTests(unittest.TestCase):
                 valid, reason = self.validate(data)
                 self.assertFalse(valid)
                 self.assertIn(expected, reason)
+
+    def test_policy_normalization_and_measured_properties(self):
+        data = copy.deepcopy(self.probe)
+        policy = self.details["settings"]["policy"]
+        data["format"]["tags"]["ENCODING_POLICY"] = json.dumps(policy, indent=2)
+        data["streams"][0].update(sample_rate="44100", channels=2, bit_rate="16000")
+        self.assertEqual(self.validate(data), (True, "healthy"))
+        changed = dict(policy, bitrate=64)
+        data["format"]["tags"]["ENCODING_POLICY"] = json.dumps(changed)
+        self.assertEqual(self.validate(data), (False, "encoding policy differs"))
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            converter.normalize_policy('{"schema":1,"schema":1}')
 
     def test_missing_and_unreadable_files_are_unhealthy(self):
         self.path.unlink()
@@ -213,6 +308,61 @@ class Mp3ValidationTests(unittest.TestCase):
         self.assertFalse(valid)
         self.assertIn("could not inspect", reason)
 
+    def test_cover_presence_and_readability_are_checked(self):
+        with_cover = copy.deepcopy(self.probe)
+        with_cover["streams"][0]["codec_type"] = "audio"
+        with_cover["streams"].append({"codec_type": "video", "codec_name": "png",
+                                      "disposition": {"attached_pic": 1}})
+        self.assertEqual(self.validate(with_cover), (False, "unexpected cover art"))
+        self.details.update(cover_index=1, cover_chapter_index=1)
+        self.assertEqual(self.validate(), (False, "cover art missing"))
+
+        def fake_run(command, **_kwargs):
+            if command[0] == "ffprobe":
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(with_cover))
+            status = 1 if "0:v:0" in command else 0
+            return subprocess.CompletedProcess(command, status, stderr="bad picture")
+
+        diagnostics = []
+        with patch.object(converter.subprocess, "run", side_effect=fake_run):
+            valid, reason = converter.validate_mp3(self.path, self.chapter, self.details,
+                                                   diagnostics=diagnostics)
+        self.assertFalse(valid)
+        self.assertIn("cover art decode failed", reason)
+        self.assertEqual(diagnostics, ["bad picture"])
+
+
+class ReportingTests(unittest.TestCase):
+    def test_error_summary_limits_and_aligns_entries(self):
+        stats = converter.RunStats(books=3)
+        for index in range(25):
+            stats.record_error(f"Book/{index}.mp3", RuntimeError("line one\nline two"))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            converter.print_summary(stats)
+        printed = output.getvalue()
+        self.assertIn("Errors (showing first 20 of 25):", printed)
+        self.assertIn("5 additional error(s) omitted", printed)
+        self.assertIn("line one line two", printed)
+        self.assertIn("20. line one line two", printed)
+        self.assertNotIn("Book/20.mp3", printed)
+
+    def test_diagnostic_paths_are_single_line(self):
+        stats = converter.RunStats()
+        stats.record_error("Book\n\x1bInjected/01.mp3", RuntimeError("failed"))
+        self.assertEqual(stats.errors[0][1], "Book Injected/01.mp3")
+        source = Path("Book\nInjected/Book.m4b")
+        self.assertEqual(converter.book_label(source), "Book Injected/Book.m4b")
+
+    def test_keyboard_interrupt_prints_summary_and_returns_130(self):
+        with patch.object(converter.shutil, "which", return_value="/usr/bin/tool"), \
+             patch.object(converter, "sync_library", side_effect=KeyboardInterrupt), \
+             patch.object(Path, "is_dir", return_value=True):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = converter.main(["--sync", "/some/library"])
+        self.assertEqual(status, 130)
+        self.assertIn("interrupted", output.getvalue())
 
 class CliAndProbeTests(unittest.TestCase):
     def test_probe_requests_audio_chapters_and_format(self):
@@ -223,7 +373,8 @@ class CliAndProbeTests(unittest.TestCase):
         command = runner.call_args.args[0]
         self.assertIn("-show_chapters", command)
         self.assertIn("-show_format", command)
-        self.assertIn("a:0", command)
+        self.assertIn("-show_streams", command)
+        self.assertNotIn("-select_streams", command)
 
     def test_invalid_option_combinations_fail_before_processing(self):
         cases = [
@@ -245,6 +396,15 @@ class CliAndProbeTests(unittest.TestCase):
                 converter.main(["book.m4b"])
         self.assertEqual(exit_status.exception.code, 2)
         self.assertIn("Missing dependency", errors.getvalue())
+
+        errors = io.StringIO()
+        missing_encoder = subprocess.CompletedProcess(["ffmpeg"], 0, stdout="Unknown encoder")
+        with patch.object(converter.shutil, "which", return_value="/usr/bin/tool"), \
+             patch.object(converter.subprocess, "run", return_value=missing_encoder), \
+             redirect_stderr(errors), self.assertRaises(SystemExit) as exit_status:
+            converter.main(["--sync", "missing"])
+        self.assertEqual(exit_status.exception.code, 2)
+        self.assertIn("libmp3lame", errors.getvalue())
 
         with tempfile.TemporaryDirectory() as folder:
             output = io.StringIO()
