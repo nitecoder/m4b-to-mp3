@@ -2,6 +2,12 @@
 
 A single-file Python 3 tool for splitting a readable M4B/MP4B audiobook into chapter MP3s. It also syncs a directory of books, repairing missing or unhealthy chapters. It does not remove DRM.
 
+## Why use it with Libation?
+
+Libation can split books into chapter MP3s while downloading them from Audible. In that workflow, the library does not also keep the M4B. Keeping both formats is useful when some of your devices play M4B and others need MP3.
+
+This tool lets Libation download M4B files as usual, then creates chapter MP3s alongside them without removing the originals. Run it on demand or schedule `--sync` with cron. The same sync command also works on a library of M4B books you already have: it creates missing chapters, rebuilds chapters when the source changes or an MP3 is unhealthy or has the wrong encoding, and skips healthy chapters on later runs.
+
 ## Requirements
 
 - Python 3.10 or newer
@@ -47,3 +53,7 @@ make clean
 ```
 
 Run `make clean` when you want to remove `__pycache__` directories and `.pyc`/`.pyo` files from the project. It leaves the Git repository, `.venv` environment, and audio files alone.
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE). FFmpeg and LAME are separate tools with their own licenses.
