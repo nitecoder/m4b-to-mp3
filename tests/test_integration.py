@@ -1,12 +1,18 @@
 """End-to-end tests using generated M4Bs in temporary book directories."""
 
+import io
 import json
 import os
+import pty
+import select
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,6 +40,7 @@ class ConverterIntegrationTests(unittest.TestCase):
         source = create_book(self.library, "Book A")
         output = source.parent / source.stem
         first = self.assert_success(source)
+        self.assertNotIn("\x1b[", first)
         self.assertIn("01-Opening-Credits.mp3", first)
         self.assertIn("CREATE", first)
         files = sorted(output.glob("*.mp3"))
@@ -58,6 +65,58 @@ class ConverterIntegrationTests(unittest.TestCase):
         self.assertEqual(snapshot(output), before)
         replaced = self.assert_success(source, "--overwrite")
         self.assertIn("RE-ENCODE", replaced)
+
+    def test_terminal_shows_live_job_stages_and_clean_summary(self):
+        source = create_book(self.library, "Terminal")
+        master, slave = pty.openpty()
+        try:
+            process = subprocess.Popen(
+                ["python3", str(Path(converter.__file__)), str(source), "--jobs=2"],
+                stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+                env={**os.environ, "TERM": "xterm"},
+            )
+            os.close(slave)
+            slave = None
+            chunks = []
+            deadline = time.monotonic() + 15
+            while True:
+                if time.monotonic() > deadline:
+                    process.kill()
+                    process.wait()
+                    self.fail("Converter did not finish while terminal output was being read")
+                if not select.select([master], [], [], 0.2)[0]:
+                    if process.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            result = process.wait(timeout=1)
+            output = b"".join(chunks).decode("utf-8", errors="replace")
+        finally:
+            if slave is not None:
+                os.close(slave)
+            os.close(master)
+        self.assertEqual(result, 0, output)
+        self.assertIn("\x1b[", output)
+        self.assertIn("Encoding", output)
+        self.assertIn("Validating", output)
+        self.assertIn("Publishing", output)
+        self.assertIn("Summary:", output)
+        self.assertNotIn("\x1b[", output[output.index("Summary:"):])
+
+    def test_auto_ceiling_and_fixed_sequential_cli_modes(self):
+        source = create_book(self.library, "Job Modes")
+        automatic = self.assert_success("--sync", source.parent, "--max-jobs", "2", "--verbose")
+        self.assertIn("2 created", automatic)
+        self.assertIn("Auto jobs: 1 (cap 2)", automatic)
+        serial = self.assert_success("--sync", source.parent, "--jobs=1")
+        self.assertIn("2 kept", serial)
+        self.assertNotIn("Auto jobs:", serial)
 
     def test_sync_creates_skips_repairs_and_rebuilds_changed_source(self):
         first_source = create_book(self.library, "Book A")
@@ -494,6 +553,57 @@ class ConverterIntegrationTests(unittest.TestCase):
         self.assertIn("Multiple source books share the same output folder", result.stdout)
         self.assertFalse((first.parent / first.stem).exists())
         self.assertTrue((other.parent / other.stem / "01-Opening-Credits.mp3").is_file())
+
+    def test_chapters_run_concurrently_with_bounded_jobs(self):
+        source = create_book(self.library, "Parallel Chapters")
+        barrier = threading.Barrier(2)
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def convert(_source, destination, _chapter, _details, overwrite=True):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait(timeout=10)
+                destination.write_bytes(b"test output")
+            finally:
+                with lock:
+                    active -= 1
+
+        stats = converter.RunStats()
+        with patch.object(converter, "convert_chapter", side_effect=convert):
+            converter.sync_book(source, jobs=2, stats=stats)
+        self.assertEqual(peak, 2)
+        self.assertEqual((stats.created, stats.failed), (2, 0))
+
+    def test_books_finish_in_order_before_next_book_starts(self):
+        create_book(self.library, "Sequential Book A")
+        create_book(self.library, "Sequential Book B")
+        original = converter.sync_book
+        events = []
+
+        def track_book(source, *arguments, **options):
+            events.append(("start", source.parent.name))
+            try:
+                return original(source, *arguments, **options)
+            finally:
+                events.append(("finish", source.parent.name))
+
+        stats = converter.RunStats()
+        output = io.StringIO()
+        with patch.object(converter, "sync_book", side_effect=track_book), \
+             redirect_stdout(output):
+            converter.sync_library(self.library, jobs=4, stats=stats)
+        self.assertEqual(events, [
+            ("start", "Sequential Book A"), ("finish", "Sequential Book A"),
+            ("start", "Sequential Book B"), ("finish", "Sequential Book B"),
+        ])
+        self.assertEqual((stats.books, stats.created, stats.failed), (2, 4, 0))
+        text = output.getvalue()
+        self.assertLess(text.index("02-Part-One.mp3"), text.index("Book: Sequential Book B"))
 
     def test_single_file_dry_run_and_custom_output(self):
         source = create_book(self.library, "Book A")

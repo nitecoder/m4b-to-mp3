@@ -6,6 +6,7 @@ import io
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 import unicodedata
 from contextlib import redirect_stderr, redirect_stdout
@@ -227,16 +228,18 @@ class PublishingTests(unittest.TestCase):
         details = {"settings": settings, "total": 1, "album": "Book", "artist": "Author",
                    "year": "", "genre": ""}
         success = subprocess.CompletedProcess(["ffmpeg"], 0, stderr="")
+        stages = []
         with patch.object(converter.subprocess, "run", return_value=success) as runner, \
              patch.object(converter, "validate_mp3", return_value=(True, "healthy")), \
              patch.object(converter, "publish_mp3", return_value=True):
             converter.convert_chapter(self.root / "source.m4b", self.destination,
-                                      chapter, details)
+                                      chapter, details, stage=stages.append)
         command = runner.call_args.args[0]
         self.assertEqual(command[command.index("-b:a") + 1], "64k")
         self.assertEqual(command[command.index("-ar") + 1], "16000")
         self.assertEqual(command[command.index("-ac") + 1], "1")
         self.assertIn(f"ENCODING_POLICY={converter.policy_json(policy)}", command)
+        self.assertEqual(stages, ["Encoding", "Validating", "Publishing"])
 
 
 class Mp3ValidationTests(unittest.TestCase):
@@ -333,6 +336,182 @@ class Mp3ValidationTests(unittest.TestCase):
 
 
 class ReportingTests(unittest.TestCase):
+    def test_live_progress_animates_stages_and_clears_before_logs(self):
+        stream = io.StringIO()
+        progress = converter.LiveProgress(stream, interval=60)
+        key = ("Book", 1)
+        try:
+            progress.start(key, "Book/01-Chapter.mp3")
+            progress.stage(key, "Encoding")
+            with progress.lock:
+                progress.tick += 1
+                progress._draw_locked()
+            progress.stage(key, "Validating")
+            progress.emit("  [1/1] 01-Chapter.mp3 CREATE")
+            progress.finish(key)
+        finally:
+            progress.close()
+        output = stream.getvalue()
+        self.assertIn("Checking", output)
+        self.assertIn("Encoding", output)
+        self.assertIn("Validating", output)
+        self.assertIn("\x1b[1A\r\x1b[J", output)
+        self.assertIn("01-Chapter.mp3 CREATE", output)
+        self.assertEqual(progress.shown, 0)
+
+    def test_parallel_interrupt_reports_finished_work(self):
+        stop = threading.Event()
+        second_started = threading.Event()
+        reported = []
+
+        def process(index):
+            if index == 0:
+                self.assertTrue(second_started.wait(timeout=10))
+                raise KeyboardInterrupt
+            if index == 1:
+                second_started.set()
+                self.assertTrue(stop.wait(timeout=10))
+            return index
+
+        with self.assertRaises(KeyboardInterrupt):
+            converter.run_chapter_jobs([0, 1, 2], process,
+                                       lambda _index, outcome: reported.append(outcome), 2, stop)
+        self.assertTrue(stop.is_set())
+        self.assertIn(1, reported)
+
+    def test_parallel_jobs_take_next_chapter_when_slot_opens(self):
+        started = [threading.Event() for _ in range(4)]
+        release = [threading.Event() for _ in range(4)]
+        result_reported = [threading.Event() for _ in range(4)]
+        reported = []
+        failures = []
+
+        def process(index):
+            started[index].set()
+            self.assertTrue(release[index].wait(timeout=10))
+            return index
+
+        def run():
+            try:
+                converter.run_chapter_jobs(range(4), process, report,
+                                           2, threading.Event())
+            except BaseException as error:
+                failures.append(error)
+
+        def report(_index, result):
+            reported.append(result)
+            result_reported[result].set()
+
+        runner = threading.Thread(target=run)
+        runner.start()
+        try:
+            self.assertTrue(started[0].wait(timeout=10))
+            self.assertTrue(started[1].wait(timeout=10))
+            self.assertFalse(started[2].is_set())
+            release[1].set()
+            self.assertTrue(result_reported[1].wait(timeout=10))
+            self.assertFalse(result_reported[0].is_set())
+            self.assertTrue(started[2].wait(timeout=10))
+            self.assertFalse(started[3].is_set())
+            release[0].set()
+            self.assertTrue(result_reported[0].wait(timeout=10))
+            self.assertTrue(started[3].wait(timeout=10))
+        finally:
+            for event in release:
+                event.set()
+            runner.join(timeout=10)
+        self.assertFalse(runner.is_alive())
+        self.assertFalse(failures)
+        self.assertEqual(reported[:2], [1, 0])
+        self.assertEqual(sorted(reported), [0, 1, 2, 3])
+
+    def test_auto_capacity_expands_from_next_chapter(self):
+        tuner = converter.AdaptiveJobs(4)
+        started = [threading.Event() for _ in range(4)]
+        release = [threading.Event() for _ in range(4)]
+        reported = []
+        failures = []
+
+        def process(index):
+            started[index].set()
+            if index == 0:
+                with tuner.condition:
+                    tuner.limit = 2
+            self.assertTrue(release[index].wait(timeout=10))
+            return index
+
+        def run():
+            try:
+                converter.run_chapters(range(4), {"cover_index": None}, process,
+                                       lambda _index, result: reported.append(result),
+                                       4, threading.Event(), tuner)
+            except BaseException as error:
+                failures.append(error)
+
+        runner = threading.Thread(target=run)
+        runner.start()
+        try:
+            self.assertTrue(started[0].wait(timeout=10))
+            self.assertFalse(started[1].is_set())
+            release[0].set()
+            self.assertTrue(started[1].wait(timeout=10))
+            self.assertTrue(started[2].wait(timeout=10))
+            self.assertFalse(started[3].is_set())
+            release[1].set()
+            self.assertTrue(started[3].wait(timeout=10))
+        finally:
+            for event in release:
+                event.set()
+            runner.join(timeout=10)
+        self.assertFalse(runner.is_alive())
+        self.assertFalse(failures)
+        self.assertEqual(sorted(reported), [0, 1, 2, 3])
+
+    def test_auto_jobs_ramps_then_backs_off_at_saturation(self):
+        tuner = converter.AdaptiveJobs(8, min_window_seconds=0, cooldown_seconds=30)
+
+        def window(count, started, interval):
+            for index in range(count):
+                with tuner.condition:
+                    tuner._observe("encode", 1.0, started,
+                                   started + interval * (index + 1), tuner.generation)
+
+        window(2, 0, 1.0)       # One job: 1 unit/second.
+        self.assertEqual(tuner.limit, 2)
+        window(4, 2, 0.4)       # Two jobs improve enough to try four.
+        self.assertEqual(tuner.limit, 4)
+        window(8, 3.6, 0.5)     # Four jobs lose throughput; return to two.
+        self.assertEqual(tuner.limit, 2)
+        self.assertEqual(tuner.history, [1, 2, 4, 2])
+        window(4, 8, 0.4)       # Cooldown prevents immediate oscillation.
+        self.assertEqual(tuner.limit, 2)
+
+    def test_auto_jobs_respects_cap_and_ignores_failed_work(self):
+        tuner = converter.AdaptiveJobs(2, min_window_seconds=0)
+        with tuner.condition:
+            tuner._observe(None, 0, 0, 1, tuner.generation)
+            tuner._observe("check", 1, 0, 1, tuner.generation)
+            tuner._observe("check", 1, 0, 2, tuner.generation)
+        self.assertEqual(tuner.limit, 2)
+        with tuner.condition:
+            for index in range(4):
+                tuner._observe("check", 1, 2, 2.5 + index / 2, tuner.generation)
+        self.assertEqual(tuner.limit, 2)
+        self.assertEqual(tuner.history, [1, 2])
+
+    def test_auto_jobs_recalibrates_after_work_type_changes(self):
+        tuner = converter.AdaptiveJobs(4, min_window_seconds=0)
+        with tuner.condition:
+            tuner._observe("encode", 1, 0, 1, tuner.generation)
+            tuner._observe("encode", 1, 0, 2, tuner.generation)
+            self.assertEqual(tuner.limit, 2)
+            tuner._observe("check", 1, 2, 3, tuner.generation)
+            tuner._observe("check", 1, 2, 4, tuner.generation)
+            self.assertEqual(tuner.limit, 2)
+            tuner._observe("check", 1, 2, 5, tuner.generation)
+        self.assertEqual((tuner.kind, tuner.limit), ("check", 1))
+        self.assertEqual(tuner.history, [1, 2, 1])
+
     def test_error_summary_limits_and_aligns_entries(self):
         stats = converter.RunStats(books=3)
         for index in range(25):
@@ -380,6 +559,11 @@ class CliAndProbeTests(unittest.TestCase):
         cases = [
             (["--sync", "book", "-o", "out"], "--output cannot be used"),
             (["--verify", "book.m4b"], "--verify requires --sync"),
+            (["--jobs", "0", "book.m4b"], "--jobs must be at least 1"),
+            (["--jobs", "many", "book.m4b"], "--jobs must be 'auto'"),
+            (["--max-jobs", "0", "book.m4b"], "--max-jobs must be at least 1"),
+            (["--jobs", "4", "--max-jobs", "8", "book.m4b"],
+             "--max-jobs is only valid with --jobs auto"),
         ]
         for arguments, message in cases:
             with self.subTest(arguments=arguments):
@@ -388,6 +572,23 @@ class CliAndProbeTests(unittest.TestCase):
                     converter.main(arguments)
                 self.assertEqual(exit_status.exception.code, 2)
                 self.assertIn(message, errors.getvalue())
+
+    def test_auto_ceiling_and_fixed_job_options(self):
+        encoder = subprocess.CompletedProcess(["ffmpeg"], 0, stdout="Encoder libmp3lame")
+        with patch.object(converter.shutil, "which", return_value="/usr/bin/tool"), \
+             patch.object(converter.subprocess, "run", return_value=encoder), \
+             patch.object(Path, "is_dir", return_value=True), \
+             patch.object(converter, "sync_library") as sync, \
+             redirect_stdout(io.StringIO()):
+            converter.main(["--sync", "/library", "--max-jobs", "3"])
+            self.assertEqual(sync.call_args.kwargs["jobs"], 3)
+            self.assertIsInstance(sync.call_args.kwargs["limiter"], converter.AdaptiveJobs)
+            converter.main(["--sync", "/library", "--jobs", "auto", "--max_jobs", "2"])
+            self.assertEqual(sync.call_args.kwargs["jobs"], 2)
+            self.assertIsInstance(sync.call_args.kwargs["limiter"], converter.AdaptiveJobs)
+            converter.main(["--sync", "/library", "--jobs", "1"])
+            self.assertEqual(sync.call_args.kwargs["jobs"], 1)
+            self.assertIsNone(sync.call_args.kwargs["limiter"])
 
     def test_missing_dependency_and_empty_library(self):
         errors = io.StringIO()
